@@ -16,6 +16,13 @@
 import { Platform } from 'react-native';
 
 const TRACK_ID_PATTERN = /track[/:]([A-Za-z0-9]{22})/;
+const REF_PATTERN = /(track|album|playlist)[/:]([A-Za-z0-9]{22})/;
+const SHORT_LINK_PATTERN = /^https?:\/\/(spotify\.link|spoti\.fi)\//i;
+const REF_IN_BODY_PATTERN =
+  /open\.spotify\.com\/(?:intl-[a-z]+\/)?(track|album|playlist)\/([A-Za-z0-9]{22})/;
+
+const MOBILE_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
 
 /**
  * Extract the 22-character Spotify track ID from any track URL or URI.
@@ -45,14 +52,98 @@ export async function extractTrackId(input) {
 }
 
 /**
+ * Identify what a Spotify link points to: { type: 'track' | 'album' | 'playlist', id }.
+ * Expands short links (spotify.link / spoti.fi) on native devices.
+ */
+export async function extractSpotifyRef(input) {
+  if (!input || typeof input !== 'string') return null;
+  const url = input.trim();
+
+  const direct = url.match(REF_PATTERN);
+  if (direct) return { type: direct[1], id: direct[2] };
+
+  if (Platform.OS !== 'web' && SHORT_LINK_PATTERN.test(url)) {
+    try {
+      const res = await fetch(url, { redirect: 'follow' });
+      const fromUrl = res.url?.match(REF_PATTERN);
+      if (fromUrl) return { type: fromUrl[1], id: fromUrl[2] };
+      const html = await res.text();
+      const fromBody = html.match(REF_IN_BODY_PATTERN);
+      if (fromBody) return { type: fromBody[1], id: fromBody[2] };
+    } catch {
+      // Fall through
+    }
+  }
+
+  return null;
+}
+
+function pickBiggestImage(images) {
+  return (images || []).reduce(
+    (best, img) => (!best || (img.maxWidth || 0) > (best.maxWidth || 0) ? img : best),
+    null
+  );
+}
+
+/**
+ * Resolve an album or playlist into its list of tracks (native only).
+ * Spotify's public embed only exposes the first ~50-100 tracks of big playlists.
+ * Returns { type, id, name, owner, coverUrl, tracks: [{ id, title, artist, durationMs }] }.
+ */
+export async function resolveSpotifyCollection(type, id) {
+  if (Platform.OS === 'web') {
+    throw new Error('Album and playlist downloads are only available in the mobile app.');
+  }
+
+  const res = await fetch(`https://open.spotify.com/embed/${type}/${id}`, {
+    headers: { 'User-Agent': MOBILE_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+  });
+  if (!res.ok) throw new Error(`Spotify ${type} lookup returned HTTP ${res.status}`);
+
+  const html = await res.text();
+  const match = html.match(
+    /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/
+  );
+  if (!match) throw new Error(`Could not read this ${type} from Spotify.`);
+
+  const entity = JSON.parse(match[1])?.props?.pageProps?.state?.data?.entity;
+  const list = entity?.trackList;
+  if (!Array.isArray(list) || !list.length) {
+    throw new Error(`This ${type} has no downloadable tracks (is it private?).`);
+  }
+
+  const tracks = list
+    .map((t) => ({
+      id: String(t.uri || '').split(':')[2],
+      title: t.title,
+      artist: t.subtitle || '',
+      durationMs: t.duration || null,
+    }))
+    .filter((t) => t.id && t.title);
+
+  const cover =
+    entity.coverArt?.sources?.[0]?.url ||
+    pickBiggestImage(entity.visualIdentity?.image)?.url ||
+    null;
+
+  return {
+    type,
+    id,
+    name: entity.name || entity.title || (type === 'album' ? 'Album' : 'Playlist'),
+    owner: entity.subtitle || '',
+    coverUrl: cover,
+    tracks,
+  };
+}
+
+/**
  * Parse Spotify's public embed page HTML (__NEXT_DATA__) on native devices.
  * Returns { id, title, artist, artists, durationMs, coverUrl }.
  */
 async function fetchFromEmbedPage(trackId) {
   const res = await fetch(`https://open.spotify.com/embed/track/${trackId}`, {
     headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36',
+      'User-Agent': MOBILE_UA,
       'Accept-Language': 'en-US,en;q=0.9',
     },
   });
@@ -70,11 +161,7 @@ async function fetchFromEmbedPage(trackId) {
   if (!title) throw new Error('Track title missing in embed JSON');
 
   const artists = (entity.artists || []).map((a) => a.name).filter(Boolean);
-  const images = entity.visualIdentity?.image || [];
-  const biggestImage = images.reduce(
-    (best, img) => (!best || (img.maxWidth || 0) > (best.maxWidth || 0) ? img : best),
-    null
-  );
+  const biggestImage = pickBiggestImage(entity.visualIdentity?.image);
 
   return {
     id: trackId,
@@ -119,7 +206,7 @@ export async function resolveSpotifyTrackOnDevice(spotifyUrl) {
   const trackId = await extractTrackId(spotifyUrl);
   if (!trackId) {
     throw new Error(
-      'That does not look like a Spotify track link (playlists/albums are not supported yet).'
+      'That does not look like a Spotify track link.'
     );
   }
 

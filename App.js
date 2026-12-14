@@ -1,6 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
-  StyleSheet,
   Text,
   View,
   TextInput,
@@ -9,41 +8,33 @@ import {
   Image,
   Platform,
   ScrollView,
-  Animated,
   SafeAreaView,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as FileSystem from 'expo-file-system/legacy';
-import * as Sharing from 'expo-sharing';
 import * as Linking from 'expo-linking';
-import { extractTrackId, resolveSpotifyTrackOnDevice } from './services/spotify';
-import { resolveAudioStreamOnDevice } from './services/audioResolver';
+import {
+  extractSpotifyRef,
+  resolveSpotifyTrackOnDevice,
+  resolveSpotifyCollection,
+} from './services/spotify';
+import {
+  API_BASE_URL,
+  downloadOnDevice,
+  downloadViaBackend,
+  saveToPhoneStorage,
+  shareFile,
+} from './services/downloader';
+import { embedTrackMetadata } from './services/tagging';
+import { loadJson, saveJson } from './services/storage';
+import { palettes } from './services/theme';
+import { makeStyles } from './styles';
+import Toasts from './components/Toasts';
+import JobRow from './components/JobRow';
 
-// ============================================================
-// Backend Configuration (Fallback for Web & Cloud Mode)
-// ============================================================
-const API_BASE_URL = (
-  process.env.EXPO_PUBLIC_API_URL ||
-  'https://tify-api.onrender.com'
-).replace(/\/+$/, '');
-
-const API_KEY = process.env.EXPO_PUBLIC_API_KEY || '';
-
-// Storage key where Android remembers the folder you picked once
-// (e.g. your "Downloads" or "Music" folder), so future downloads
-// save with 1 click and NEVER open the file manager again!
-const ANDROID_SAVED_DIR_FILE =
-  Platform.OS !== 'web' && FileSystem.documentDirectory
-    ? FileSystem.documentDirectory + '.tify_save_dir_uri'
-    : null;
-
-function getApiHeaders() {
-  const headers = {};
-  if (API_KEY) {
-    headers['x-api-key'] = API_KEY;
-  }
-  return headers;
-}
+// How many tracks download at the same time.
+const MAX_PARALLEL = 3;
+const HISTORY_LIMIT = 30;
 
 function formatDuration(ms) {
   if (!ms || typeof ms !== 'number') return null;
@@ -53,150 +44,166 @@ function formatDuration(ms) {
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
 
-function toSafeFileName(name) {
+function formatWhen(value) {
+  if (typeof value !== 'number') return value || ''; // legacy entries stored a ready-made string
+  const d = new Date(value);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function looksLikeSpotify(text) {
   return (
-    name
-      .replace(/[\/\\:*?"<>|]/g, '_')
-      .replace(/[\x00-\x1f]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim() || `track_${Date.now()}.m4a`
+    text.includes('spotify.com/') || text.includes('spotify.link/') || text.startsWith('spotify:')
   );
 }
 
 /**
- * Directly save the downloaded file into the user's phone storage on Android
- * using StorageAccessFramework (remembers the folder after the first time!),
- * or show the native Save sheet on iOS.
+ * Android's share-target plugin forwards shared text as `tify://share?text=<url-encoded text>`.
+ * Decode it and pull the Spotify URL out of any surrounding message text.
  */
-async function saveToPhoneStorage(tempFileUri, fileName, mimeType = 'audio/mp4') {
-  if (Platform.OS === 'android' && FileSystem.StorageAccessFramework) {
-    const SAF = FileSystem.StorageAccessFramework;
-    let directoryUri = null;
-
-    // 1. Check if the user already granted a folder (like "Downloads") earlier
-    if (ANDROID_SAVED_DIR_FILE) {
-      try {
-        const info = await FileSystem.getInfoAsync(ANDROID_SAVED_DIR_FILE);
-        if (info.exists) {
-          directoryUri = (await FileSystem.readAsStringAsync(ANDROID_SAVED_DIR_FILE)).trim();
-        }
-      } catch {
-        directoryUri = null;
-      }
-    }
-
-    const writeIntoDir = async (dirUri) => {
-      const base64 = await FileSystem.readAsStringAsync(tempFileUri, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      const destUri = await SAF.createFileAsync(dirUri, fileName, mimeType);
-      await FileSystem.writeAsStringAsync(destUri, base64, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      return destUri;
-    };
-
-    // 2. Try writing directly into the remembered folder (zero popups!)
-    if (directoryUri) {
-      try {
-        await writeIntoDir(directoryUri);
-        return { savedDirectly: true };
-      } catch {
-        // Permission was revoked or folder deleted; ask again below
-        directoryUri = null;
-      }
-    }
-
-    // 3. First time only: ask user to pick their Downloads/Music folder once
-    const perm = await SAF.requestDirectoryPermissionsAsync();
-    if (perm.granted && perm.directoryUri) {
-      if (ANDROID_SAVED_DIR_FILE) {
-        try {
-          await FileSystem.writeAsStringAsync(ANDROID_SAVED_DIR_FILE, perm.directoryUri);
-        } catch {
-          // ignore
-        }
-      }
-      await writeIntoDir(perm.directoryUri);
-      return { savedDirectly: true };
+function normalizeIncomingUrl(raw) {
+  if (!raw) return '';
+  let text = raw;
+  const shared = raw.match(/^tify:\/\/share\?text=([\s\S]*)$/);
+  if (shared) {
+    try {
+      text = decodeURIComponent(shared[1]);
+    } catch {
+      text = shared[1];
     }
   }
-
-  // Fallback for iOS (or if Android folder prompt was dismissed)
-  if (await Sharing.isAvailableAsync()) {
-    await Sharing.shareAsync(tempFileUri, {
-      mimeType,
-      dialogTitle: `Save ${fileName}`,
-    });
-    return { savedDirectly: true };
-  }
-
-  return { savedDirectly: false };
+  const spotify = text.match(/https?:\/\/(?:open\.spotify\.com|spotify\.link|spoti\.fi)\/\S+/i);
+  return (spotify ? spotify[0] : text).trim();
 }
 
 export default function App() {
   const [url, setUrl] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [step, setStep] = useState('idle'); // 'idle' | 'metadata' | 'downloading' | 'saving' | 'done'
-  const [engineUsed, setEngineUsed] = useState(
-    Platform.OS === 'web' ? 'Cloud API' : 'On-Device (Residential IP)'
-  );
-  const [statusMessage, setStatusMessage] = useState('');
-  const [progress, setProgress] = useState(0);
-  const [currentTrack, setCurrentTrack] = useState(null);
-  // Holds the ready-to-save file on mobile so the user gets an in-app "Save to Phone" button!
-  const [readyTrackFile, setReadyTrackFile] = useState(null);
+  const [preview, setPreview] = useState(null); // { kind: 'track', track } | { kind: 'collection', collection }
+  const [jobs, setJobs] = useState([]);
   const [history, setHistory] = useState([]);
-  const [banner, setBanner] = useState(null); // { type: 'error' | 'success' | 'info', text: string }
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [toasts, setToasts] = useState([]);
+  const [themeMode, setThemeMode] = useState('dark');
 
-  const progressAnim = useRef(new Animated.Value(0)).current;
-  const lastPreviewedIdRef = useRef(null);
+  const lastPreviewKeyRef = useRef(null);
+  const startedRef = useRef(new Set());
+  const jobsRef = useRef([]);
+  const counterRef = useRef(0);
 
-  // Listen for incoming Spotify links shared to the mobile app
+  const theme = palettes[themeMode] || palettes.dark;
+  const styles = useMemo(() => makeStyles(theme), [theme]);
+  const engineUsed = Platform.OS === 'web' ? 'Cloud API' : 'On-Device (Residential IP)';
+
+  jobsRef.current = jobs;
+
+  // ------------------------------------------------------------
+  // Toasts
+  // ------------------------------------------------------------
+  const showToast = useCallback((type, text) => {
+    const id = `t-${++counterRef.current}`;
+    setToasts((prev) => [...prev.filter((t) => t.text !== text), { id, type, text }].slice(-3));
+  }, []);
+  const dismissToast = useCallback(
+    (id) => setToasts((prev) => prev.filter((t) => t.id !== id)),
+    []
+  );
+
+  // ------------------------------------------------------------
+  // Settings (theme) & persisted "Recent downloads"
+  // ------------------------------------------------------------
+  useEffect(() => {
+    (async () => {
+      const settings = await loadJson('settings', {});
+      if (settings?.theme && palettes[settings.theme]) setThemeMode(settings.theme);
+
+      const saved = await loadJson('history', []);
+      let items = Array.isArray(saved) ? saved : [];
+      if (Platform.OS !== 'web') {
+        // Drop dangling file references (e.g. the OS cleared the app's storage)
+        items = await Promise.all(
+          items.map(async (item) => {
+            if (!item.localUri) return item;
+            try {
+              const info = await FileSystem.getInfoAsync(item.localUri);
+              return info.exists ? item : { ...item, localUri: null };
+            } catch {
+              return { ...item, localUri: null };
+            }
+          })
+        );
+      }
+      setHistory(items);
+      setHistoryLoaded(true);
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (historyLoaded) saveJson('history', history);
+  }, [history, historyLoaded]);
+
+  const toggleTheme = () => {
+    const next = themeMode === 'dark' ? 'light' : 'dark';
+    setThemeMode(next);
+    saveJson('settings', { theme: next });
+  };
+
+  const addToHistory = (item) => {
+    setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)].slice(0, HISTORY_LIMIT));
+  };
+
+  // ------------------------------------------------------------
+  // Incoming Spotify links shared to the mobile app
+  // ------------------------------------------------------------
   useEffect(() => {
     if (Platform.OS === 'web') return;
-    const handleDeepLink = (event) => {
-      if (event.url) setUrl(event.url);
+    const accept = (raw) => {
+      const incoming = normalizeIncomingUrl(raw);
+      if (incoming && looksLikeSpotify(incoming)) setUrl(incoming);
     };
-    const subscription = Linking.addEventListener('url', handleDeepLink);
+    // Cold start: the app was launched by sharing a link to it.
+    Linking.getInitialURL().then(accept).catch(() => {});
+    const subscription = Linking.addEventListener('url', (event) => accept(event.url));
     return () => subscription.remove();
   }, []);
 
-  // Load recent download history from web localStorage when running in browser
-  useEffect(() => {
-    if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
-      try {
-        const saved = window.localStorage.getItem('tify_history');
-        if (saved) setHistory(JSON.parse(saved));
-      } catch {
-        // ignore storage errors
-      }
-    }
-  }, []);
-
-  // Step 2.1: Instant on-device Spotify metadata preview as soon as a valid link is pasted!
+  // ------------------------------------------------------------
+  // Instant on-device preview as soon as a valid link is pasted
+  // (single track or whole album / playlist)
+  // ------------------------------------------------------------
   useEffect(() => {
     let cancelled = false;
+    let finished = false;
+    let key = null;
 
     const checkPreview = async () => {
       const trimmed = url.trim();
-      if (!trimmed || loading) return;
+      if (!trimmed) return;
 
-      const trackId = await extractTrackId(trimmed);
-      if (!trackId || trackId === lastPreviewedIdRef.current) return;
+      const ref = await extractSpotifyRef(trimmed);
+      if (!ref) return;
+      const refKey = `${ref.type}:${ref.id}`;
+      if (refKey === lastPreviewKeyRef.current) return;
 
-      lastPreviewedIdRef.current = trackId;
-      setReadyTrackFile(null);
+      key = refKey;
+      lastPreviewKeyRef.current = key;
+      setPreview(null);
       setPreviewLoading(true);
       try {
-        const meta = await resolveSpotifyTrackOnDevice(trimmed);
-        if (!cancelled && meta) {
-          setCurrentTrack(meta);
+        if (ref.type === 'track') {
+          const track = await resolveSpotifyTrackOnDevice(trimmed);
+          if (!cancelled) setPreview({ kind: 'track', track });
+        } else {
+          const collection = await resolveSpotifyCollection(ref.type, ref.id);
+          if (!cancelled) setPreview({ kind: 'collection', collection });
         }
-      } catch {
-        // Ignore preview error; main download flow will handle or fallback
+      } catch (err) {
+        if (!cancelled && ref.type !== 'track') showToast('error', err.message);
       } finally {
+        finished = true;
         if (!cancelled) setPreviewLoading(false);
       }
     };
@@ -205,514 +212,354 @@ export default function App() {
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      // Interrupted before finishing: allow the next run to retry this link.
+      if (key && !finished && lastPreviewKeyRef.current === key) lastPreviewKeyRef.current = null;
     };
-  }, [url, loading]);
-
-  // Animate progress bar smoothly whenever `progress` updates
-  useEffect(() => {
-    Animated.timing(progressAnim, {
-      toValue: Math.max(0, Math.min(100, progress)),
-      duration: 300,
-      useNativeDriver: false,
-    }).start();
-  }, [progress]);
-
-  const showBanner = (type, text) => {
-    setBanner({ type, text });
-    if (type !== 'error') {
-      setTimeout(() => {
-        setBanner((prev) => (prev?.text === text ? null : prev));
-      }, 5500);
-    }
-  };
-
-  const addToHistory = (item) => {
-    setHistory((prev) => {
-      const updated = [item, ...prev.filter((x) => x.id !== item.id)].slice(0, 10);
-      if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
-        try {
-          window.localStorage.setItem('tify_history', JSON.stringify(updated));
-        } catch {
-          // ignore
-        }
-      }
-      return updated;
-    });
-  };
+  }, [url, showToast]);
 
   const handlePasteClipboard = async () => {
     if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard) {
       try {
         const text = await navigator.clipboard.readText();
-        if (text) {
-          setUrl(text.trim());
-          setBanner(null);
-        }
+        if (text) setUrl(text.trim());
       } catch {
-        showBanner('info', 'Press Ctrl+V / Cmd+V in the box to paste your link.');
+        showToast('info', 'Press Ctrl+V / Cmd+V in the box to paste your link.');
       }
     }
   };
 
-  const delay = (ms) => new Promise((res) => setTimeout(res, ms));
+  // ------------------------------------------------------------
+  // Download queue: up to MAX_PARALLEL tracks at once
+  // ------------------------------------------------------------
+  const updateJob = useCallback((id, patch) => {
+    setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, ...patch } : j)));
+  }, []);
 
-  // ============================================================
-  // PATH A (Primary on Mobile): On-Device Extraction + Download
-  // Runs directly from the phone's residential IP with 0% -> 100%
-  // byte progress via FileSystem.createDownloadResumable!
-  // ============================================================
-  const runOnDeviceDownload = async (targetUrl) => {
-    setEngineUsed('On-Device (Residential IP)');
-    setStep('metadata');
-    setProgress(5);
-    setStatusMessage('Resolving Spotify track metadata on device...');
+  const runJob = async (job) => {
+    const hooks = {
+      knownTrack: job.knownTrack,
+      onStage: (stage, message) => updateJob(job.id, { stage, message }),
+      onProgress: (progress) => updateJob(job.id, { progress }),
+      onTrack: (track) => updateJob(job.id, { track }),
+    };
 
-    const track =
-      currentTrack?.id === (await extractTrackId(targetUrl)) && currentTrack?.artist
-        ? currentTrack
-        : await resolveSpotifyTrackOnDevice(targetUrl);
-
-    setCurrentTrack(track);
-
-    setStep('downloading');
-    setProgress(15);
-    setStatusMessage('Resolving direct .m4a stream from your mobile IP...');
-
-    const streamInfo = await resolveAudioStreamOnDevice(track);
-
-    const niceName = toSafeFileName(
-      `${[track.artist || streamInfo.videoAuthor, track.title].filter(Boolean).join(' - ')}.m4a`
-    );
-    const fileUri = FileSystem.documentDirectory + niceName;
-
-    setStatusMessage('Downloading native .m4a stream (0%)...');
-
-    // Step 2.3: Real-Time 0% -> 100% byte download progress
-    const downloadResumable = FileSystem.createDownloadResumable(
-      streamInfo.streamUrl,
-      fileUri,
-      {
-        headers: streamInfo.userAgent
-          ? { 'User-Agent': streamInfo.userAgent }
-          : undefined,
-      },
-      (downloadProgress) => {
-        const totalBytes =
-          downloadProgress.totalBytesExpectedToWrite > 0
-            ? downloadProgress.totalBytesExpectedToWrite
-            : streamInfo.contentLength || 0;
-        if (totalBytes > 0) {
-          const rawPct = Math.min(
-            100,
-            Math.round((downloadProgress.totalBytesWritten / totalBytes) * 100)
-          );
-          setProgress(15 + Math.round(rawPct * 0.8));
-          setStatusMessage(`Downloading native .m4a audio (${rawPct}%)...`);
-        }
-      }
-    );
-
-    const downloadResult = await downloadResumable.downloadAsync();
-    if (!downloadResult || downloadResult.status !== 200) {
-      throw new Error(
-        `Direct stream download returned status ${downloadResult?.status || 'unknown'}`
-      );
-    }
-
-    return { track, fileName: niceName, localUri: downloadResult.uri };
-  };
-
-  // ============================================================
-  // PATH B (Web & Automatic Fallback): Cloud Backend (`tify-api`)
-  // ============================================================
-  const deliverBackendFile = async (sessionId, fallbackFileName) => {
-    const fileUrl = `${API_BASE_URL}/get-file?sessionId=${encodeURIComponent(sessionId)}`;
-
-    if (Platform.OS === 'web') {
-      if (API_KEY) {
-        const res = await fetch(fileUrl, { headers: getApiHeaders() });
-        if (!res.ok) throw new Error('Failed to stream audio file from server.');
-        const blob = await res.blob();
-        const blobUrl = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = fallbackFileName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.URL.revokeObjectURL(blobUrl);
-      } else {
-        const a = document.createElement('a');
-        a.href = fileUrl;
-        a.download = fallbackFileName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }
-      return { localUri: null, fileName: fallbackFileName };
-    }
-
-    // Native mobile fallback with real-time byte progress
-    const safeName = toSafeFileName(fallbackFileName);
-    const fileUri = FileSystem.documentDirectory + safeName;
-
-    const downloadResumable = FileSystem.createDownloadResumable(
-      fileUrl,
-      fileUri,
-      { headers: getApiHeaders() },
-      (dp) => {
-        if (dp.totalBytesExpectedToWrite > 0) {
-          const pct = Math.round(
-            (dp.totalBytesWritten / dp.totalBytesExpectedToWrite) * 100
-          );
-          setProgress(90 + Math.round(pct * 0.1));
-        }
-      }
-    );
-
-    const downloadResult = await downloadResumable.downloadAsync();
-    if (!downloadResult || downloadResult.status !== 200) {
-      throw new Error('Failed to save audio file to your device.');
-    }
-
-    return { localUri: downloadResult.uri, fileName: safeName };
-  };
-
-  const runBackendDownload = async (targetUrl) => {
-    setEngineUsed('Cloud API');
-    setStep('metadata');
-    setProgress(8);
-    setStatusMessage('Resolving Spotify track info (waking server if idle)...');
-
-    const initResponse = await fetch(
-      `${API_BASE_URL}/download?url=${encodeURIComponent(targetUrl)}`,
-      { headers: getApiHeaders() }
-    );
-
-    let initData;
-    try {
-      initData = await initResponse.json();
-    } catch {
-      throw new Error(`Server returned an unexpected response (${initResponse.status}).`);
-    }
-
-    if (!initResponse.ok || !initData.success) {
-      throw new Error(initData.error || 'Could not initialize download.');
-    }
-
-    const { sessionId, track } = initData;
-    if (track) setCurrentTrack(track);
-
-    setStep('downloading');
-    setProgress(18);
-    setStatusMessage('Matching & extracting native .m4a audio stream...');
-
-    let finalFileName = track
-      ? `${[track.artist, track.title].filter(Boolean).join(' - ')}.m4a`
-      : `track_${Date.now()}.m4a`;
-
-    let isReady = false;
-    while (!isReady) {
-      await delay(2000);
-
-      const statusResponse = await fetch(
-        `${API_BASE_URL}/status?sessionId=${encodeURIComponent(sessionId)}`,
-        { headers: getApiHeaders() }
-      );
-      const statusData = await statusResponse.json();
-
-      if (statusData.track) {
-        setCurrentTrack(statusData.track);
-      }
-
-      if (typeof statusData.progress === 'number' && statusData.progress > 0) {
-        const mapped = 20 + Math.round(statusData.progress * 0.7);
-        setProgress(mapped);
-        setStatusMessage(`Downloading high-quality audio (${statusData.progress}%)...`);
-      }
-
-      if (statusData.status === 'ready') {
-        if (statusData.fileName) finalFileName = statusData.fileName;
-        isReady = true;
-      } else if (statusData.status === 'failed') {
-        throw new Error('Backend audio extraction failed for this track.');
-      }
-    }
-
-    setStep('saving');
-    setProgress(92);
-    setStatusMessage(
-      Platform.OS === 'web'
-        ? 'Triggering browser file download...'
-        : 'Preparing audio file on device...'
-    );
-
-    const saved = await deliverBackendFile(sessionId, finalFileName);
-    return { track: track || currentTrack, fileName: saved.fileName, localUri: saved.localUri };
-  };
-
-  // ============================================================
-  // In-App "Save to Phone" Prompt Handler (Mobile)
-  // ============================================================
-  const handleSaveToPhone = async (fileObj = readyTrackFile) => {
-    if (!fileObj?.localUri) return;
-    try {
-      const res = await saveToPhoneStorage(
-        fileObj.localUri,
-        fileObj.fileName,
-        fileObj.fileName.endsWith('.mp3') ? 'audio/mpeg' : 'audio/mp4'
-      );
-      if (res.savedDirectly) {
-        setReadyTrackFile((prev) => (prev ? { ...prev, savedToDevice: true } : null));
-        showBanner('success', `Saved "${fileObj.fileName}" directly to your phone!`);
-      }
-    } catch (err) {
-      showBanner('error', err.message || 'Could not save file to folder.');
-    }
-  };
-
-  // ============================================================
-  // Unified Download Trigger (On-Device Primary -> Cloud Fallback)
-  // ============================================================
-  const triggerDownload = async (overrideUrl) => {
-    const targetUrl = (typeof overrideUrl === 'string' ? overrideUrl : url).trim();
-
-    if (!targetUrl) {
-      showBanner('error', 'Please paste a Spotify track link first.');
-      return;
-    }
-
-    if (
-      !targetUrl.includes('spotify.com/') &&
-      !targetUrl.includes('spotify.link/') &&
-      !targetUrl.startsWith('spotify:')
-    ) {
-      showBanner('error', 'That doesn’t look like a valid Spotify link.');
-      return;
-    }
-
-    setBanner(null);
-    setReadyTrackFile(null);
-    setLoading(true);
-    setProgress(4);
+    updateJob(job.id, { status: 'running', progress: 4, message: 'Starting…', error: null });
 
     try {
       let result;
-
       if (Platform.OS !== 'web') {
-        // Primary on Mobile: On-Device Residential IP Extraction
         try {
-          result = await runOnDeviceDownload(targetUrl);
+          result = await downloadOnDevice(job.url, hooks);
         } catch (onDeviceErr) {
-          console.warn(
-            '[!] On-device extraction failed, falling back to tify-api:',
-            onDeviceErr.message
-          );
-          setStatusMessage('Switching to Cloud API fallback...');
-          result = await runBackendDownload(targetUrl);
+          console.warn('[!] On-device extraction failed, falling back to tify-api:', onDeviceErr.message);
+          updateJob(job.id, { message: 'Switching to Cloud API fallback...' });
+          result = await downloadViaBackend(job.url, hooks);
         }
       } else {
-        // On Web Browser: Browsers block cross-origin requests to YouTube/googlevideo via CORS,
-        // so we preview metadata on-device and stream the audio via tify-api.
-        result = await runBackendDownload(targetUrl);
+        // Browsers block cross-origin requests to YouTube (CORS), so web streams via tify-api.
+        result = await downloadViaBackend(job.url, hooks);
       }
 
-      setProgress(100);
-      setStep('done');
-      setLoading(false);
-      setStatusMessage('Ready!');
+      const track = result.track || job.knownTrack || null;
 
-      const track = result.track;
-      const historyItem = {
-        id: track?.id || String(Date.now()),
+      let tagged = false;
+      if (Platform.OS !== 'web' && result.localUri && track) {
+        updateJob(job.id, { stage: 'tagging', message: 'Embedding cover art & tags…', progress: 96 });
+        tagged = await embedTrackMetadata(result.localUri, track, { album: job.album });
+      }
+
+      updateJob(job.id, {
+        status: 'done',
+        progress: 100,
+        message: 'Ready!',
+        result,
+        track,
+        tagged,
+      });
+
+      addToHistory({
+        id: track?.id || job.trackId || job.id,
         title: track?.title || result.fileName,
         artist: track?.artist || 'Spotify Track',
         coverUrl: track?.coverUrl || null,
         durationMs: track?.durationMs || null,
         fileName: result.fileName,
         localUri: result.localUri,
-        spotifyUrl: targetUrl,
-        downloadedAt: new Date().toLocaleTimeString([], {
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-      };
-
-      addToHistory(historyItem);
+        spotifyUrl: job.url,
+        downloadedAt: Date.now(),
+      });
 
       if (Platform.OS === 'web') {
-        showBanner(
-          'success',
-          `Downloaded "${result.fileName}" to your browser downloads!`
+        showToast('success', `Downloaded "${result.fileName}" to your browser downloads!`);
+      }
+    } catch (err) {
+      console.error(err);
+      updateJob(job.id, {
+        status: 'error',
+        error: err.message || 'Could not complete download. Check your connection.',
+      });
+      showToast('error', err.message || 'Could not complete download. Check your connection.');
+    }
+  };
+
+  // Scheduler: whenever the job list changes, fill free slots with queued jobs.
+  useEffect(() => {
+    let slots = MAX_PARALLEL - jobs.filter((j) => j.status === 'running').length;
+    for (const job of jobs) {
+      if (slots <= 0) break;
+      if (job.status === 'queued' && !startedRef.current.has(job.id)) {
+        startedRef.current.add(job.id);
+        slots--;
+        runJob(job);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobs]);
+
+  const enqueue = (items) => {
+    const active = new Set(
+      jobsRef.current
+        .filter((j) => j.status === 'queued' || j.status === 'running')
+        .map((j) => j.trackId)
+    );
+    const fresh = items.filter((i) => !active.has(i.trackId));
+    if (fresh.length) {
+      const newJobs = fresh.map((i) => ({
+        ...i,
+        id: `job-${++counterRef.current}`,
+        status: 'queued',
+        progress: 0,
+      }));
+      setJobs((prev) => [...prev, ...newJobs]);
+    }
+    return { added: fresh.length, skipped: items.length - fresh.length };
+  };
+
+  const triggerDownload = async (overrideUrl) => {
+    const target = (typeof overrideUrl === 'string' ? overrideUrl : url).trim();
+
+    if (!target) {
+      showToast('error', 'Please paste a Spotify link first.');
+      return;
+    }
+    if (!looksLikeSpotify(target)) {
+      showToast('error', 'That doesn’t look like a valid Spotify link.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const ref = await extractSpotifyRef(target);
+
+      if (ref && ref.type !== 'track') {
+        const collection =
+          preview?.kind === 'collection' &&
+          preview.collection.id === ref.id &&
+          preview.collection.type === ref.type
+            ? preview.collection
+            : await resolveSpotifyCollection(ref.type, ref.id);
+
+        const { added, skipped } = enqueue(
+          collection.tracks.map((t) => ({
+            trackId: t.id,
+            url: `https://open.spotify.com/track/${t.id}`,
+            knownTrack: { ...t, coverUrl: null },
+            collection: collection.name,
+            album: ref.type === 'album' ? collection.name : undefined,
+          }))
+        );
+        showToast(
+          added ? 'success' : 'info',
+          added
+            ? `Queued ${added} track${added === 1 ? '' : 's'} from "${collection.name}"` +
+                (skipped ? ` (${skipped} already downloading)` : '')
+            : 'Those tracks are already downloading.'
         );
       } else {
-        // Show the in-app "Save to Phone" prompt instead of forcefully redirecting to another app!
-        setReadyTrackFile({
-          localUri: result.localUri,
-          fileName: result.fileName,
-          track,
-          savedToDevice: false,
-        });
+        const trackUrl = ref ? `https://open.spotify.com/track/${ref.id}` : target;
+        const known = preview?.kind === 'track' && ref && preview.track.id === ref.id ? preview.track : undefined;
+        const { added } = enqueue([
+          { trackId: ref?.id || target, url: trackUrl, knownTrack: known },
+        ]);
+        if (!added) showToast('info', 'That track is already downloading.');
       }
 
       setUrl('');
-      lastPreviewedIdRef.current = null;
+      setPreview(null);
+      lastPreviewKeyRef.current = null;
     } catch (err) {
-      console.error(err);
-      setLoading(false);
-      setStep('idle');
-      setProgress(0);
-      showBanner(
-        'error',
-        err.message || 'Could not complete download. Check your connection.'
-      );
+      showToast('error', err.message || 'Could not read that Spotify link.');
+    } finally {
+      setSubmitting(false);
     }
+  };
+
+  // ------------------------------------------------------------
+  // Job / history actions
+  // ------------------------------------------------------------
+  const saveFile = async (localUri, fileName) => {
+    try {
+      const res = await saveToPhoneStorage(
+        localUri,
+        fileName,
+        fileName.endsWith('.mp3') ? 'audio/mpeg' : 'audio/mp4'
+      );
+      if (res.savedDirectly) {
+        showToast('success', `Saved "${fileName}" to your phone!`);
+        return true;
+      }
+    } catch (err) {
+      showToast('error', err.message || 'Could not save file to folder.');
+    }
+    return false;
+  };
+
+  const handleSaveJob = async (job) => {
+    if (!job.result?.localUri) return;
+    if (await saveFile(job.result.localUri, job.result.fileName)) {
+      updateJob(job.id, { saved: true });
+    }
+  };
+
+  const handleSaveAll = async () => {
+    // Sequential on purpose: the first save may ask for a folder, the rest reuse it silently.
+    for (const job of jobsRef.current.filter((j) => j.status === 'done' && !j.saved)) {
+      await handleSaveJob(job);
+    }
+  };
+
+  const handleShareJob = async (job) => {
+    try {
+      await shareFile(job.result?.localUri, job.result?.fileName);
+    } catch (err) {
+      showToast('error', err.message || 'Could not open the share sheet.');
+    }
+  };
+
+  const handleRetry = (job) => {
+    startedRef.current.delete(job.id);
+    updateJob(job.id, { status: 'queued', progress: 0, error: null });
+  };
+
+  const handleRemoveJob = (id) => {
+    startedRef.current.delete(id);
+    setJobs((prev) => prev.filter((j) => j.id !== id || j.status === 'running'));
+  };
+
+  const clearFinishedJobs = () => {
+    setJobs((prev) => prev.filter((j) => j.status === 'queued' || j.status === 'running'));
   };
 
   const handleHistoryAction = async (item) => {
     if (Platform.OS !== 'web' && item.localUri) {
-      await handleSaveToPhone({
-        localUri: item.localUri,
-        fileName: item.fileName,
-        track: item,
-      });
+      await saveFile(item.localUri, item.fileName);
       return;
     }
     if (item.spotifyUrl) {
-      setUrl(item.spotifyUrl);
-      triggerDownload(item.spotifyUrl);
+      enqueue([{ trackId: item.id, url: item.spotifyUrl, knownTrack: item }]);
     }
   };
 
-  const progressWidth = progressAnim.interpolate({
-    inputRange: [0, 100],
-    outputRange: ['0%', '100%'],
-  });
+  // ------------------------------------------------------------
+  // Derived UI state
+  // ------------------------------------------------------------
+  const running = jobs.filter((j) => j.status === 'running').length;
+  const queued = jobs.filter((j) => j.status === 'queued').length;
+  const doneJobs = jobs.filter((j) => j.status === 'done');
+  const unsavedCount = doneJobs.filter((j) => !j.saved).length;
+  const finishedCount = jobs.filter((j) => j.status === 'done' || j.status === 'error').length;
 
-  const STEPS = [
-    { key: 'metadata', label: '1. Metadata' },
-    { key: 'downloading', label: '2. Extract .M4A' },
-    { key: 'saving', label: '3. Ready' },
-  ];
-
-  const getStepState = (key) => {
-    const order = ['metadata', 'downloading', 'saving', 'done'];
-    const currentIdx = order.indexOf(step);
-    const targetIdx = order.indexOf(key);
-    if (currentIdx > targetIdx || step === 'done') return 'completed';
-    if (currentIdx === targetIdx) return 'active';
-    return 'pending';
-  };
+  const collection = preview?.kind === 'collection' ? preview.collection : null;
+  const previewTrack = preview?.kind === 'track' ? preview.track : null;
+  const buttonLabel = collection
+    ? `Download ${collection.type} (${collection.tracks.length} tracks)`
+    : 'Download Audio (.m4a)';
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <StatusBar style="light" />
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        keyboardShouldPersistTaps="handled"
-      >
+      <StatusBar style={theme.mode === 'dark' ? 'light' : 'dark'} />
+      <Toasts toasts={toasts} onDismiss={dismissToast} styles={styles} />
+
+      <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
         <View style={styles.ambientGlow} pointerEvents="none" />
 
         <View style={styles.mainWrapper}>
           {/* Header / Branding */}
           <View style={styles.header}>
-
             <View style={styles.titleRow}>
               <View style={styles.logoCircle}>
                 <Text style={styles.logoIcon}>♫</Text>
               </View>
               <View>
                 <Text style={styles.title}>Tify</Text>
-                <Text style={styles.subtitle}>
-                  Tify • Spotify Downloader
-                </Text>
+                <Text style={styles.subtitle}>Tify • Spotify Downloader</Text>
               </View>
             </View>
-          </View>
-
-          {/* Non-blocking Toast / Status Banner */}
-          {banner && (
-            <View
-              style={[
-                styles.banner,
-                banner.type === 'error' && styles.bannerError,
-                banner.type === 'success' && styles.bannerSuccess,
-              ]}
+            <TouchableOpacity
+              style={styles.themeToggle}
+              onPress={toggleTheme}
+              accessibilityLabel="Toggle dark and light mode"
             >
-              <Text style={styles.bannerIcon}>
-                {banner.type === 'error' ? '⚠️' : banner.type === 'success' ? '✓' : 'ℹ️'}
-              </Text>
-              <Text style={styles.bannerText}>{banner.text}</Text>
-              <TouchableOpacity onPress={() => setBanner(null)} style={styles.bannerClose}>
-                <Text style={styles.bannerCloseText}>✕</Text>
-              </TouchableOpacity>
-            </View>
-          )}
+              <Text style={styles.themeToggleText}>{theme.mode === 'dark' ? '☀️' : '🌙'}</Text>
+            </TouchableOpacity>
+          </View>
 
           {/* Main Input Card */}
           <View style={styles.card}>
-            <Text style={styles.inputLabel}>SPOTIFY TRACK URL</Text>
+            <Text style={styles.inputLabel}>SPOTIFY TRACK, ALBUM OR PLAYLIST LINK</Text>
 
             <View style={styles.inputRow}>
               <TextInput
                 style={styles.input}
                 placeholder="https://open.spotify.com/track/..."
-                placeholderTextColor="#5E6478"
+                placeholderTextColor={theme.textFaint}
+                keyboardAppearance={theme.mode}
                 value={url}
-                onChangeText={(text) => {
-                  setUrl(text);
-                  if (banner?.type === 'error') setBanner(null);
-                }}
-                editable={!loading}
+                onChangeText={setUrl}
+                editable={!submitting}
                 autoCapitalize="none"
                 autoCorrect={false}
-                onSubmitEditing={() => !loading && triggerDownload()}
+                onSubmitEditing={() => !submitting && triggerDownload()}
               />
 
-              {url.length > 0 && !loading ? (
+              {url.length > 0 && !submitting ? (
                 <TouchableOpacity
                   style={styles.inlineActionBtn}
                   onPress={() => {
                     setUrl('');
-                    lastPreviewedIdRef.current = null;
+                    setPreview(null);
+                    lastPreviewKeyRef.current = null;
                   }}
                 >
                   <Text style={styles.inlineActionText}>Clear</Text>
                 </TouchableOpacity>
-              ) : Platform.OS === 'web' && !loading ? (
-                <TouchableOpacity
-                  style={styles.inlineActionBtn}
-                  onPress={handlePasteClipboard}
-                >
+              ) : Platform.OS === 'web' && !submitting ? (
+                <TouchableOpacity style={styles.inlineActionBtn} onPress={handlePasteClipboard}>
                   <Text style={styles.inlineActionText}>Paste</Text>
                 </TouchableOpacity>
               ) : null}
             </View>
 
-            {/* Primary Download Button */}
             <TouchableOpacity
-              style={[styles.primaryButton, loading && styles.primaryButtonDisabled]}
+              style={[styles.primaryButton, submitting && styles.primaryButtonDisabled]}
               onPress={() => triggerDownload()}
-              disabled={loading}
+              disabled={submitting}
               activeOpacity={0.85}
             >
-              {loading ? (
+              {submitting ? (
                 <View style={styles.buttonLoadingRow}>
-                  <ActivityIndicator color="#061209" size="small" />
-                  <Text style={styles.primaryButtonText}>Processing Track...</Text>
+                  <ActivityIndicator color={theme.onAccent} size="small" />
+                  <Text style={styles.primaryButtonText}>Checking link...</Text>
                 </View>
               ) : (
-                <Text style={styles.primaryButtonText}>Download Audio (.m4a)</Text>
+                <Text style={styles.primaryButtonText}>{buttonLabel}</Text>
               )}
             </TouchableOpacity>
 
-            {/* Quick Sample Track Pill for 1-click testing */}
-            {!loading && !url && (
+            {!submitting && !url && (
               <TouchableOpacity
                 style={styles.samplePill}
-                onPress={() =>
-                  setUrl('https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b')
-                }
+                onPress={() => setUrl('https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b')}
               >
                 <Text style={styles.samplePillText}>
                   Try sample link: The Weeknd – Blinding Lights →
@@ -721,14 +568,14 @@ export default function App() {
             )}
           </View>
 
-          {/* Live Track Metadata, Progress & In-App Save Prompt Card */}
-          {(loading || previewLoading || currentTrack) && (
+          {/* Live preview of the pasted link */}
+          {(previewLoading || preview) && (
             <View style={styles.trackCard}>
-              {currentTrack ? (
+              {previewTrack || collection ? (
                 <View style={styles.trackPreviewRow}>
-                  {currentTrack.coverUrl ? (
+                  {(previewTrack || collection).coverUrl ? (
                     <Image
-                      source={{ uri: currentTrack.coverUrl }}
+                      source={{ uri: (previewTrack || collection).coverUrl }}
                       style={styles.albumArt}
                     />
                   ) : (
@@ -740,20 +587,22 @@ export default function App() {
                   <View style={styles.trackMetaInfo}>
                     <View style={styles.formatBadgeRow}>
                       <View style={styles.formatPill}>
-                        <Text style={styles.formatPillText}>AAC / .M4A</Text>
-                      </View>
-                      {currentTrack.durationMs ? (
-                        <Text style={styles.durationText}>
-                          {formatDuration(currentTrack.durationMs)}
+                        <Text style={styles.formatPillText}>
+                          {collection ? collection.type.toUpperCase() : 'AAC / .M4A'}
                         </Text>
+                      </View>
+                      {previewTrack?.durationMs ? (
+                        <Text style={styles.durationText}>{formatDuration(previewTrack.durationMs)}</Text>
                       ) : null}
                     </View>
 
                     <Text style={styles.trackTitle} numberOfLines={2}>
-                      {currentTrack.title}
+                      {previewTrack ? previewTrack.title : collection.name}
                     </Text>
                     <Text style={styles.trackArtist} numberOfLines={1}>
-                      {currentTrack.artist || 'Spotify Track'}
+                      {previewTrack
+                        ? previewTrack.artist || 'Spotify Track'
+                        : `${collection.owner ? collection.owner + ' • ' : ''}${collection.tracks.length} tracks`}
                     </Text>
                   </View>
                 </View>
@@ -766,115 +615,58 @@ export default function App() {
                   </View>
                 </View>
               )}
-
-              {/* Stepper & Progress Bar while downloading */}
-              {loading && (
-                <View style={styles.progressSection}>
-                  <View style={styles.stepsRow}>
-                    {STEPS.map((s) => {
-                      const state = getStepState(s.key);
-                      return (
-                        <View
-                          key={s.key}
-                          style={[
-                            styles.stepChip,
-                            state === 'active' && styles.stepChipActive,
-                            state === 'completed' && styles.stepChipDone,
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.stepChipText,
-                              state === 'active' && styles.stepChipTextActive,
-                              state === 'completed' && styles.stepChipTextDone,
-                            ]}
-                          >
-                            {state === 'completed' ? '✓ ' : ''}
-                            {s.label}
-                          </Text>
-                        </View>
-                      );
-                    })}
-                  </View>
-
-                  <View style={styles.progressBarTrack}>
-                    <Animated.View
-                      style={[styles.progressBarFill, { width: progressWidth }]}
-                    />
-                  </View>
-
-                  <View style={styles.statusRow}>
-                    <Text style={styles.statusText}>{statusMessage}</Text>
-                    <Text style={styles.percentText}>{progress}%</Text>
-                  </View>
-                </View>
-              )}
-
-              {/* In-App Save Prompt on Mobile once download finishes */}
-              {!loading && readyTrackFile && Platform.OS !== 'web' && (
-                <View style={styles.savePromptBox}>
-                  <View style={styles.savePromptHeader}>
-                    <Text style={styles.savePromptCheck}>✓</Text>
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.savePromptTitle}>
-                        {readyTrackFile.savedToDevice
-                          ? 'Saved to your phone!'
-                          : 'Audio Ready to Save'}
-                      </Text>
-                      <Text style={styles.savePromptSub} numberOfLines={1}>
-                        {readyTrackFile.fileName}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <View style={styles.savePromptActions}>
-                    <TouchableOpacity
-                      style={styles.savePrimaryBtn}
-                      onPress={() => handleSaveToPhone(readyTrackFile)}
-                      activeOpacity={0.85}
-                    >
-                      <Text style={styles.savePrimaryBtnText}>
-                        {readyTrackFile.savedToDevice
-                          ? '✓ Saved (Tap to Save Copy)'
-                          : '⬇ Save to Phone'}
-                      </Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={styles.shareSecondaryBtn}
-                      onPress={async () => {
-                        if (await Sharing.isAvailableAsync()) {
-                          await Sharing.shareAsync(readyTrackFile.localUri, {
-                            mimeType: 'audio/mp4',
-                          });
-                        }
-                      }}
-                    >
-                      <Text style={styles.shareSecondaryBtnText}>Share</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
-              )}
             </View>
           )}
 
-          {/* Recent Downloads Section */}
+          {/* Download queue (parallel downloads) */}
+          {jobs.length > 0 && (
+            <View style={styles.queueSection}>
+              <View style={styles.sectionHeader}>
+                <Text style={styles.sectionTitle}>
+                  DOWNLOADS • {running} ACTIVE{queued ? ` • ${queued} QUEUED` : ''}
+                </Text>
+                <View style={styles.sectionActions}>
+                  {Platform.OS !== 'web' && unsavedCount > 1 ? (
+                    <TouchableOpacity onPress={handleSaveAll}>
+                      <Text style={styles.sectionAction}>Save all ({unsavedCount})</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                  {finishedCount > 0 ? (
+                    <TouchableOpacity onPress={clearFinishedJobs}>
+                      <Text style={styles.sectionActionMuted}>Clear finished</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              </View>
+
+              {jobs.map((job) => (
+                <JobRow
+                  key={job.id}
+                  job={job}
+                  styles={styles}
+                  onSave={handleSaveJob}
+                  onShare={handleShareJob}
+                  onRetry={handleRetry}
+                  onRemove={handleRemoveJob}
+                />
+              ))}
+            </View>
+          )}
+
+          {/* Recent Downloads (persisted across restarts) */}
           {history.length > 0 && (
             <View style={styles.historySection}>
-              <View style={styles.historyHeader}>
-                <Text style={styles.historyTitle}>RECENT DOWNLOADS</Text>
+              <View style={styles.sectionHeader}>
+                <Text style={styles.sectionTitle}>RECENT DOWNLOADS</Text>
                 <TouchableOpacity onPress={() => setHistory([])}>
-                  <Text style={styles.clearHistoryText}>Clear</Text>
+                  <Text style={styles.sectionActionMuted}>Clear</Text>
                 </TouchableOpacity>
               </View>
 
               {history.map((item) => (
                 <View key={item.id} style={styles.historyItem}>
                   {item.coverUrl ? (
-                    <Image
-                      source={{ uri: item.coverUrl }}
-                      style={styles.historyCover}
-                    />
+                    <Image source={{ uri: item.coverUrl }} style={styles.historyCover} />
                   ) : (
                     <View style={[styles.historyCover, styles.albumArtPlaceholder]}>
                       <Text style={{ fontSize: 16 }}>🎵</Text>
@@ -886,7 +678,7 @@ export default function App() {
                       {item.title}
                     </Text>
                     <Text style={styles.historyTrackSub} numberOfLines={1}>
-                      {item.artist} • {item.downloadedAt}
+                      {item.artist} • {formatWhen(item.downloadedAt)}
                     </Text>
                   </View>
 
@@ -895,7 +687,7 @@ export default function App() {
                     onPress={() => handleHistoryAction(item)}
                   >
                     <Text style={styles.historyActionText}>
-                      {Platform.OS === 'web' ? 'Again' : 'Save'}
+                      {Platform.OS !== 'web' && item.localUri ? 'Save' : 'Again'}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -906,7 +698,8 @@ export default function App() {
           {/* Footer info */}
           <View style={styles.footer}>
             <Text style={styles.footerText}>
-              Mode: {engineUsed} • Fallback: {API_BASE_URL.replace(/^https?:\/\//, '')}
+              Mode: {engineUsed} • Up to {MAX_PARALLEL} at once • Fallback:{' '}
+              {API_BASE_URL.replace(/^https?:\/\//, '')}
             </Text>
           </View>
         </View>
@@ -914,494 +707,3 @@ export default function App() {
     </SafeAreaView>
   );
 }
-
-const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: '#090A0F',
-  },
-  scrollContent: {
-    flexGrow: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 36,
-    paddingHorizontal: 20,
-  },
-  ambientGlow: {
-    position: 'absolute',
-    top: -120,
-    width: 380,
-    height: 380,
-    borderRadius: 190,
-    backgroundColor: 'rgba(29, 185, 84, 0.10)',
-  },
-  mainWrapper: {
-    width: '100%',
-    maxWidth: 480,
-  },
-  header: {
-    marginBottom: 24,
-  },
-  badgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: 'rgba(29, 185, 84, 0.12)',
-    borderWidth: 1,
-    borderColor: 'rgba(29, 185, 84, 0.3)',
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 999,
-    marginBottom: 14,
-  },
-  liveDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: '#1DB954',
-    marginRight: 6,
-  },
-  badgeText: {
-    color: '#1ED760',
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 1.2,
-  },
-  titleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  logoCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 14,
-    backgroundColor: '#1DB954',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 14,
-  },
-  logoIcon: {
-    fontSize: 24,
-    color: '#051409',
-    fontWeight: '900',
-  },
-  title: {
-    fontSize: 30,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    letterSpacing: -0.5,
-  },
-  subtitle: {
-    fontSize: 13,
-    color: '#8B92A5',
-    marginTop: 2,
-  },
-  banner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#171A24',
-    borderWidth: 1,
-    borderColor: '#2B3040',
-    borderRadius: 12,
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    marginBottom: 16,
-  },
-  bannerError: {
-    backgroundColor: 'rgba(239, 68, 68, 0.12)',
-    borderColor: 'rgba(239, 68, 68, 0.4)',
-  },
-  bannerSuccess: {
-    backgroundColor: 'rgba(29, 185, 84, 0.12)',
-    borderColor: 'rgba(29, 185, 84, 0.4)',
-  },
-  bannerIcon: {
-    fontSize: 15,
-    marginRight: 10,
-    color: '#FFFFFF',
-  },
-  bannerText: {
-    flex: 1,
-    color: '#E5E7EB',
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  bannerClose: {
-    paddingLeft: 10,
-    paddingVertical: 2,
-  },
-  bannerCloseText: {
-    color: '#8B92A5',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  card: {
-    backgroundColor: '#12151E',
-    borderRadius: 18,
-    padding: 20,
-    borderWidth: 1,
-    borderColor: '#1F2433',
-    marginBottom: 16,
-  },
-  inputLabel: {
-    color: '#8B92A5',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 1.1,
-    marginBottom: 10,
-  },
-  inputRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#0B0D13',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#252B3B',
-    paddingLeft: 14,
-    paddingRight: 8,
-    height: 52,
-    marginBottom: 16,
-  },
-  input: {
-    flex: 1,
-    color: '#FFFFFF',
-    fontSize: 14,
-    height: '100%',
-    ...(Platform.OS === 'web' ? { outlineStyle: 'none' } : {}),
-  },
-  inlineActionBtn: {
-    backgroundColor: '#1B2030',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 8,
-    marginLeft: 8,
-  },
-  inlineActionText: {
-    color: '#C3C9D9',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  primaryButton: {
-    height: 52,
-    backgroundColor: '#1DB954',
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  primaryButtonDisabled: {
-    backgroundColor: '#168D40',
-    opacity: 0.85,
-  },
-  buttonLoadingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  primaryButtonText: {
-    color: '#051208',
-    fontSize: 16,
-    fontWeight: '800',
-    marginLeft: 8,
-  },
-  samplePill: {
-    marginTop: 14,
-    alignSelf: 'center',
-    paddingVertical: 4,
-  },
-  samplePillText: {
-    color: '#6E768A',
-    fontSize: 12,
-  },
-  trackCard: {
-    backgroundColor: '#12151E',
-    borderRadius: 18,
-    padding: 18,
-    borderWidth: 1,
-    borderColor: '#1F2433',
-    marginBottom: 16,
-  },
-  trackPreviewRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  albumArt: {
-    width: 72,
-    height: 72,
-    borderRadius: 12,
-    backgroundColor: '#1B2030',
-    marginRight: 14,
-  },
-  albumArtPlaceholder: {
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  albumArtPlaceholderIcon: {
-    fontSize: 26,
-  },
-  trackMetaInfo: {
-    flex: 1,
-  },
-  formatBadgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  formatPill: {
-    backgroundColor: 'rgba(29, 185, 84, 0.15)',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 5,
-    marginRight: 8,
-  },
-  formatPillText: {
-    color: '#1ED760',
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-  },
-  durationText: {
-    color: '#7D8599',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  trackTitle: {
-    color: '#FFFFFF',
-    fontSize: 17,
-    fontWeight: '700',
-    marginBottom: 3,
-  },
-  trackArtist: {
-    color: '#9CA3B5',
-    fontSize: 14,
-  },
-  skeletonRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  skeletonArt: {
-    width: 64,
-    height: 64,
-    borderRadius: 12,
-    backgroundColor: '#1B2030',
-    marginRight: 14,
-  },
-  skeletonTextCol: {
-    flex: 1,
-  },
-  skeletonLineWide: {
-    width: '75%',
-    height: 14,
-    borderRadius: 6,
-    backgroundColor: '#1B2030',
-    marginBottom: 10,
-  },
-  skeletonLineShort: {
-    width: '45%',
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: '#171B29',
-  },
-  progressSection: {
-    marginTop: 18,
-    paddingTop: 16,
-    borderTopWidth: 1,
-    borderTopColor: '#1C202E',
-  },
-  stepsRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 12,
-  },
-  stepChip: {
-    flex: 1,
-    paddingVertical: 5,
-    paddingHorizontal: 6,
-    borderRadius: 7,
-    backgroundColor: '#0D0F17',
-    marginHorizontal: 3,
-    alignItems: 'center',
-  },
-  stepChipActive: {
-    backgroundColor: 'rgba(29, 185, 84, 0.16)',
-    borderWidth: 1,
-    borderColor: 'rgba(29, 185, 84, 0.4)',
-  },
-  stepChipDone: {
-    backgroundColor: '#161B26',
-  },
-  stepChipText: {
-    color: '#5B6275',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  stepChipTextActive: {
-    color: '#1ED760',
-    fontWeight: '700',
-  },
-  stepChipTextDone: {
-    color: '#9CA3B5',
-  },
-  progressBarTrack: {
-    width: '100%',
-    height: 8,
-    backgroundColor: '#0B0D13',
-    borderRadius: 999,
-    overflow: 'hidden',
-    marginBottom: 10,
-  },
-  progressBarFill: {
-    height: '100%',
-    backgroundColor: '#1DB954',
-    borderRadius: 999,
-  },
-  statusRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  statusText: {
-    color: '#8B92A5',
-    fontSize: 12,
-    flex: 1,
-    marginRight: 8,
-  },
-  percentText: {
-    color: '#1ED760',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  savePromptBox: {
-    marginTop: 18,
-    paddingTop: 16,
-    borderTopWidth: 1,
-    borderTopColor: '#1C202E',
-  },
-  savePromptHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 14,
-  },
-  savePromptCheck: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: 'rgba(29, 185, 84, 0.18)',
-    color: '#1ED760',
-    textAlign: 'center',
-    lineHeight: 28,
-    fontSize: 14,
-    fontWeight: '800',
-    marginRight: 10,
-  },
-  savePromptTitle: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  savePromptSub: {
-    color: '#8B92A5',
-    fontSize: 12,
-    marginTop: 2,
-  },
-  savePromptActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  savePrimaryBtn: {
-    flex: 1,
-    height: 46,
-    backgroundColor: '#1DB954',
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 10,
-  },
-  savePrimaryBtnText: {
-    color: '#051208',
-    fontSize: 14,
-    fontWeight: '800',
-  },
-  shareSecondaryBtn: {
-    height: 46,
-    paddingHorizontal: 16,
-    backgroundColor: '#1B2030',
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  shareSecondaryBtnText: {
-    color: '#C3C9D9',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  historySection: {
-    backgroundColor: '#12151E',
-    borderRadius: 18,
-    padding: 18,
-    borderWidth: 1,
-    borderColor: '#1F2433',
-    marginBottom: 16,
-  },
-  historyHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  historyTitle: {
-    color: '#8B92A5',
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 1.1,
-  },
-  clearHistoryText: {
-    color: '#6E768A',
-    fontSize: 12,
-  },
-  historyItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 10,
-    borderTopWidth: 1,
-    borderTopColor: '#1A1E2B',
-  },
-  historyCover: {
-    width: 42,
-    height: 42,
-    borderRadius: 8,
-    backgroundColor: '#1B2030',
-    marginRight: 12,
-  },
-  historyInfo: {
-    flex: 1,
-    marginRight: 10,
-  },
-  historyTrackTitle: {
-    color: '#E5E7EB',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  historyTrackSub: {
-    color: '#7D8599',
-    fontSize: 12,
-    marginTop: 2,
-  },
-  historyActionBtn: {
-    backgroundColor: '#1B2030',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-  },
-  historyActionText: {
-    color: '#1ED760',
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  footer: {
-    alignItems: 'center',
-    marginTop: 8,
-  },
-  footerText: {
-    color: '#4B5263',
-    fontSize: 11,
-  },
-});

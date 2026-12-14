@@ -43,25 +43,6 @@
             "BROWSABLE",
             "DEFAULT"
           ]
-        },
-        {
-          "action": "VIEW",
-          "autoVerify": false,
-          "data": [
-            {
-              "scheme": "https",
-              "host": "open.spotify.com",
-              "pathPrefix": "/track"
-            },
-            {
-              "scheme": "https",
-              "host": "spotify.link"
-            }
-          ],
-          "category": [
-            "BROWSABLE",
-            "DEFAULT"
-          ]
         }
       ]
     },
