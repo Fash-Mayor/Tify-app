@@ -56,34 +56,39 @@ class TifyDownloadServiceModule : Module() {
     }
 
     AsyncFunction("startOrUpdate") { title: String, body: String, progress: Int, paused: Boolean ->
-      val ctx = appContext.reactContext ?: return@AsyncFunction
-      val intent = Intent(ctx, TifyDownloadForegroundService::class.java).apply {
-        action = TifyDownloadForegroundService.ACTION_START_OR_UPDATE
-        putExtra(TifyDownloadForegroundService.EXTRA_TITLE, title)
-        putExtra(TifyDownloadForegroundService.EXTRA_BODY, body)
-        putExtra(TifyDownloadForegroundService.EXTRA_PROGRESS, progress)
-        putExtra(TifyDownloadForegroundService.EXTRA_PAUSED, paused)
-      }
-      try {
-        ContextCompat.startForegroundService(ctx, intent)
-      } catch (_: Throwable) {
-        // Android 12+ background start restrictions — ignore so JS never crashes.
+      val ctx = appContext.reactContext
+      if (ctx != null) {
+        val intent = Intent(ctx, TifyDownloadForegroundService::class.java).apply {
+          action = TifyDownloadForegroundService.ACTION_START_OR_UPDATE
+          putExtra(TifyDownloadForegroundService.EXTRA_TITLE, title)
+          putExtra(TifyDownloadForegroundService.EXTRA_BODY, body)
+          putExtra(TifyDownloadForegroundService.EXTRA_PROGRESS, progress)
+          putExtra(TifyDownloadForegroundService.EXTRA_PAUSED, paused)
+        }
+        try {
+          ContextCompat.startForegroundService(ctx, intent)
+        } catch (_: Throwable) {
+          // Android 12+ background start restrictions — ignore so JS never crashes.
+        }
       }
     }
 
     AsyncFunction("stop") {
-      val ctx = appContext.reactContext ?: return@AsyncFunction
-      if (!TifyDownloadForegroundService.running) return@AsyncFunction
-      try {
-        ctx.stopService(Intent(ctx, TifyDownloadForegroundService::class.java))
-      } catch (_: Throwable) {
-        // ignore
+      val ctx = appContext.reactContext
+      if (ctx != null && TifyDownloadForegroundService.running) {
+        try {
+          ctx.stopService(Intent(ctx, TifyDownloadForegroundService::class.java))
+        } catch (_: Throwable) {
+          // ignore
+        }
       }
     }
 
     AsyncFunction("showCompleted") { title: String, body: String ->
-      val ctx = appContext.reactContext ?: return@AsyncFunction
-      TifyDownloadForegroundService.showCompleted(ctx, title, body)
+      val ctx = appContext.reactContext
+      if (ctx != null) {
+        TifyDownloadForegroundService.showCompleted(ctx, title, body)
+      }
     }
 
     Function("isRunning") {
