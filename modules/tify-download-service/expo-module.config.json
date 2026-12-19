@@ -1,0 +1,6 @@
+{
+  "platforms": ["android"],
+  "android": {
+    "modules": ["com.fashmayor.tify.downloadservice.TifyDownloadServiceModule"]
+  }
+}

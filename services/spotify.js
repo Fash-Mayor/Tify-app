@@ -17,12 +17,69 @@ import { Platform } from 'react-native';
 
 const TRACK_ID_PATTERN = /track[/:]([A-Za-z0-9]{22})/;
 const REF_PATTERN = /(track|album|playlist)[/:]([A-Za-z0-9]{22})/;
+const BARE_ID_PATTERN = /^[A-Za-z0-9]{22}$/;
 const SHORT_LINK_PATTERN = /^https?:\/\/(spotify\.link|spoti\.fi)\//i;
 const REF_IN_BODY_PATTERN =
   /open\.spotify\.com\/(?:intl-[a-z]+\/)?(track|album|playlist)\/([A-Za-z0-9]{22})/;
 
 const MOBILE_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+
+const bareIdCache = new Map();
+
+export function isBareSpotifyId(input) {
+  return typeof input === 'string' && BARE_ID_PATTERN.test(input.trim());
+}
+
+/**
+ * Probe a bare 22-character Spotify ID against track → album → playlist
+ * endpoints to figure out what entity type it refers to.
+ */
+export async function probeBareSpotifyId(id) {
+  if (!isBareSpotifyId(id)) return null;
+  const cleanId = id.trim();
+  if (bareIdCache.has(cleanId)) return bareIdCache.get(cleanId);
+
+  const types = ['track', 'album', 'playlist'];
+  for (const type of types) {
+    try {
+      if (Platform.OS !== 'web') {
+        const res = await fetch(`https://open.spotify.com/embed/${type}/${cleanId}`, {
+          headers: { 'User-Agent': MOBILE_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+        });
+        if (!res.ok) continue;
+        const html = await res.text();
+        const match = html.match(
+          /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/
+        );
+        if (!match) continue;
+        const entity = JSON.parse(match[1])?.props?.pageProps?.state?.data?.entity;
+        if (entity?.name || entity?.title) {
+          const ref = { type, id: cleanId };
+          bareIdCache.set(cleanId, ref);
+          return ref;
+        }
+      } else {
+        const entityUrl = `https://open.spotify.com/${type}/${cleanId}`;
+        const res = await fetch(
+          `https://open.spotify.com/oembed?url=${encodeURIComponent(entityUrl)}`
+        );
+        if (!res.ok) continue;
+        const data = await res.json();
+        if (data?.title) {
+          const ref = { type, id: cleanId };
+          bareIdCache.set(cleanId, ref);
+          return ref;
+        }
+      }
+    } catch {
+      // Try next type
+    }
+  }
+
+  bareIdCache.set(cleanId, null);
+  return null;
+}
 
 /**
  * Extract the 22-character Spotify track ID from any track URL or URI.
@@ -33,6 +90,8 @@ export async function extractTrackId(input) {
 
   const direct = url.match(TRACK_ID_PATTERN);
   if (direct) return direct[1];
+
+  if (isBareSpotifyId(url)) return url;
 
   // Expand short links (spotify.link / spoti.fi) on native devices
   if (Platform.OS !== 'web' && /^https?:\/\/(spotify\.link|spoti\.fi)\//i.test(url)) {
@@ -73,6 +132,10 @@ export async function extractSpotifyRef(input) {
     } catch {
       // Fall through
     }
+  }
+
+  if (isBareSpotifyId(url)) {
+    return probeBareSpotifyId(url);
   }
 
   return null;

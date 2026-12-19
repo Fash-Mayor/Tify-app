@@ -3,15 +3,15 @@
     "name": "Tify",
     "slug": "tify",
     "scheme": "tify",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
-    "icon": "./assets/logo.png",
-    "userInterfaceStyle": "dark",
+    "icon": "./assets/light-logo.png",
+    "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "splash": {
-      "image": "./assets/logo.png",
+      "image": "./assets/light-logo.png",
       "resizeMode": "contain",
-      "backgroundColor": "#090A0F"
+      "backgroundColor": "#f7f6fc"
     },
     "ios": {
       "supportsTablet": true,
@@ -19,11 +19,17 @@
     },
     "android": {
       "adaptiveIcon": {
-        "foregroundImage": "./assets/logo.png",
-        "backgroundColor": "#090A0F"
+        "foregroundImage": "./assets/light-logo.png",
+        "backgroundColor": "#f7f6fc"
       },
       "edgeToEdgeEnabled": true,
       "package": "com.fashmayor.tify",
+      "permissions": [
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_DATA_SYNC",
+        "POST_NOTIFICATIONS",
+        "WAKE_LOCK"
+      ],
       "intentFilters": [
         {
           "action": "VIEW",
@@ -36,7 +42,21 @@
             },
             {
               "scheme": "https",
+              "host": "open.spotify.com",
+              "pathPrefix": "/album"
+            },
+            {
+              "scheme": "https",
+              "host": "open.spotify.com",
+              "pathPrefix": "/playlist"
+            },
+            {
+              "scheme": "https",
               "host": "spotify.link"
+            },
+            {
+              "scheme": "https",
+              "host": "spoti.fi"
             }
           ],
           "category": [
@@ -49,11 +69,25 @@
     "web": {
       "name": "Tify",
       "shortName": "Tify",
-      "favicon": "./assets/logo.png",
+      "favicon": "./assets/light-logo.png",
       "bundler": "metro"
     },
     "plugins": [
-      "./plugins/withAndroidShareTarget"
+      "./plugins/withAndroidShareTarget",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#f7f6fc",
+          "image": "./assets/light-logo.png",
+          "imageWidth": 200,
+          "resizeMode": "contain",
+          "dark": {
+            "image": "./assets/dark-logo.png",
+            "backgroundColor": "#141720"
+          }
+        }
+      ],
+      "expo-secure-store"
     ],
     "extra": {
       "eas": {

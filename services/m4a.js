@@ -218,6 +218,254 @@ function assertFragmentsMoofRelative(bytes, topBoxes) {
   }
 }
 
+// ---------- fragmented MP4 -> regular MP4 ("defragment") ----------
+//
+// YouTube's DASH audio is a *fragmented* MP4 (ftyp, moov, sidx, moof+mdat, moof+mdat, ...) with
+// major brand "dash". Many Android scanners/players only read tags from regular M4A files, so we
+// rewrite it into the classic layout every tool produces: ftyp, moov (full sample tables), mdat.
+// The audio samples are copied byte-for-byte; only the container is rebuilt.
+
+const TABLE_BOXES = new Set(['stts', 'stsc', 'stsz', 'stz2', 'stco', 'co64', 'stss', 'sdtp']);
+
+function readU64(bytes, pos) {
+  const hi = readU32(bytes, pos);
+  if (hi > 0x1fffff) throw new Error('Value too large');
+  return hi * 4294967296 + readU32(bytes, pos + 4);
+}
+
+function writeU32(bytes, pos, value) {
+  bytes.set(u32(value >>> 0), pos);
+}
+
+function writeU64(bytes, pos, value) {
+  writeU32(bytes, pos, Math.floor(value / 4294967296));
+  writeU32(bytes, pos + 4, value % 4294967296);
+}
+
+function findChild(bytes, parent, type) {
+  return parseBoxes(bytes, parent.start + parent.header, parent.end).find((c) => c.type === type);
+}
+
+/** [timescale, duration] offsets (relative to the box payload) for mvhd / mdhd. */
+function timeFieldOffsets(version) {
+  return version === 1 ? { scale: 20, dur: 24, wide: true } : { scale: 12, dur: 16, wide: false };
+}
+
+function patchDuration(copy, headerSize, offsets, duration) {
+  const p = headerSize;
+  if (offsets.wide) writeU64(copy, p + offsets.dur, duration);
+  else writeU32(copy, p + offsets.dur, duration);
+}
+
+function readTimescale(bytes, b) {
+  const p = b.start + b.header;
+  return readU32(bytes, p + timeFieldOffsets(bytes[p]).scale);
+}
+
+function sampleTable(type, entriesBytes) {
+  return box(type, u32(0), entriesBytes);
+}
+
+function collectFragments(bytes, top, trex) {
+  const chunks = []; // { sizes: number[], durations: number[], data: Uint8Array }
+  for (let i = 0; i < top.length; i++) {
+    const moof = top[i];
+    if (moof.type !== 'moof') continue;
+
+    const trafs = parseBoxes(bytes, moof.start + moof.header, moof.end).filter((c) => c.type === 'traf');
+    if (trafs.length !== 1) throw new Error('Expected one traf per fragment');
+    const trafChildren = parseBoxes(bytes, trafs[0].start + trafs[0].header, trafs[0].end);
+
+    const tfhd = trafChildren.find((c) => c.type === 'tfhd');
+    if (!tfhd) throw new Error('Missing tfhd');
+    let p = tfhd.start + tfhd.header;
+    const tfFlags = readU32(bytes, p) & 0xffffff;
+    if (tfFlags & 0x1) throw new Error('Fragment uses absolute base_data_offset');
+    p += 8; // flags + track id
+    if (tfFlags & 0x2) p += 4;
+    let defaultDuration = trex.duration;
+    let defaultSize = trex.size;
+    if (tfFlags & 0x8) {
+      defaultDuration = readU32(bytes, p);
+      p += 4;
+    }
+    if (tfFlags & 0x10) {
+      defaultSize = readU32(bytes, p);
+      p += 4;
+    }
+
+    const nextMdat = top[i + 1]?.type === 'mdat' ? top[i + 1] : null;
+    let cursor = nextMdat ? nextMdat.start + nextMdat.header : moof.end + 8;
+
+    for (const trun of trafChildren.filter((c) => c.type === 'trun')) {
+      let q = trun.start + trun.header;
+      const flags = readU32(bytes, q) & 0xffffff;
+      const count = readU32(bytes, q + 4);
+      q += 8;
+      let dataStart = cursor;
+      if (flags & 0x1) {
+        dataStart = moof.start + (readU32(bytes, q) | 0);
+        q += 4;
+      }
+      if (flags & 0x4) q += 4;
+
+      const sizes = new Array(count);
+      const durations = new Array(count);
+      let total = 0;
+      for (let n = 0; n < count; n++) {
+        if (flags & 0x100) {
+          durations[n] = readU32(bytes, q);
+          q += 4;
+        } else durations[n] = defaultDuration;
+        if (flags & 0x200) {
+          sizes[n] = readU32(bytes, q);
+          q += 4;
+        } else sizes[n] = defaultSize;
+        if (flags & 0x400) q += 4;
+        if (flags & 0x800) q += 4;
+        total += sizes[n];
+      }
+      if (dataStart < 0 || dataStart + total > bytes.length) throw new Error('Sample data out of range');
+      chunks.push({ sizes, durations, data: bytes.subarray(dataStart, dataStart + total) });
+      cursor = dataStart + total;
+    }
+  }
+  if (!chunks.length) throw new Error('No samples found');
+  return chunks;
+}
+
+/**
+ * Convert a fragmented MP4 (single audio track) into a regular MP4. Returns the input
+ * unchanged when the file is not fragmented. Throws if the layout is not understood.
+ */
+export function flattenFragmentedMp4(bytes) {
+  const top = parseBoxes(bytes, 0, bytes.length);
+  if (!top.some((b) => b.type === 'moof')) return bytes;
+
+  const moov = top.find((b) => b.type === 'moov');
+  if (!top.some((b) => b.type === 'ftyp') || !moov) throw new Error('Not an MP4/M4A file');
+
+  const moovChildren = parseBoxes(bytes, moov.start + moov.header, moov.end);
+  const traks = moovChildren.filter((c) => c.type === 'trak');
+  if (traks.length !== 1) throw new Error('Expected a single audio track');
+  const mvhd = moovChildren.find((c) => c.type === 'mvhd');
+  const mdhd = findChild(bytes, findChild(bytes, traks[0], 'mdia'), 'mdhd');
+  if (!mvhd || !mdhd) throw new Error('Missing mvhd/mdhd');
+
+  // Defaults from mvex/trex
+  const trex = { duration: 0, size: 0 };
+  const mvex = moovChildren.find((c) => c.type === 'mvex');
+  if (mvex) {
+    const t = findChild(bytes, mvex, 'trex');
+    if (t) {
+      const p = t.start + t.header;
+      trex.duration = readU32(bytes, p + 12);
+      trex.size = readU32(bytes, p + 16);
+    }
+  }
+
+  const chunks = collectFragments(bytes, top, trex);
+
+  // ----- sample tables -----
+  const allSizes = [];
+  const allDurations = [];
+  for (const c of chunks) {
+    allSizes.push(...c.sizes);
+    allDurations.push(...c.durations);
+  }
+  const sampleCount = allSizes.length;
+  const totalDuration = allDurations.reduce((a, b) => a + b, 0);
+
+  const sttsRuns = [];
+  for (const d of allDurations) {
+    const last = sttsRuns[sttsRuns.length - 1];
+    if (last && last[1] === d) last[0]++;
+    else sttsRuns.push([1, d]);
+  }
+  const stscRuns = [];
+  chunks.forEach((c, idx) => {
+    const last = stscRuns[stscRuns.length - 1];
+    if (!last || last[1] !== c.sizes.length) stscRuns.push([idx + 1, c.sizes.length, 1]);
+  });
+
+  const words = (arr) => {
+    const out = new Uint8Array(arr.length * 4);
+    arr.forEach((v, i) => writeU32(out, i * 4, v));
+    return out;
+  };
+
+  const stts = sampleTable('stts', concat(u32(sttsRuns.length), words(sttsRuns.flat())));
+  const stsc = sampleTable('stsc', concat(u32(stscRuns.length), words(stscRuns.flat())));
+  const stsz = sampleTable('stsz', concat(u32(0), u32(sampleCount), words(allSizes)));
+  const buildStco = (offsets) => sampleTable('stco', concat(u32(offsets.length), words(offsets)));
+
+  // ----- durations -----
+  const mdhdVersion = bytes[mdhd.start + mdhd.header];
+  const mvhdVersion = bytes[mvhd.start + mvhd.header];
+  const mediaScale = readTimescale(bytes, mdhd);
+  const movieScale = readTimescale(bytes, mvhd);
+  const movieDuration = Math.round((totalDuration * movieScale) / mediaScale);
+
+  const mapBox = (b, ctx) => {
+    const kids = () => parseBoxes(bytes, b.start + b.header, b.end);
+    if (b.type === 'trak' || b.type === 'mdia' || b.type === 'minf') {
+      return box(b.type, ...kids().map((c) => mapBox(c, ctx)));
+    }
+    if (b.type === 'stbl') {
+      const out = [];
+      for (const c of kids()) {
+        if (TABLE_BOXES.has(c.type)) continue;
+        out.push(bytes.slice(c.start, c.end));
+        if (c.type === 'stsd') out.push(stts, stsc, stsz, ctx.stco);
+      }
+      return box('stbl', ...out);
+    }
+    const copy = bytes.slice(b.start, b.end);
+    if (b.type === 'mdhd') {
+      patchDuration(copy, b.header, timeFieldOffsets(mdhdVersion), totalDuration);
+    } else if (b.type === 'tkhd') {
+      const v = copy[b.header];
+      patchDuration(copy, b.header, { dur: v === 1 ? 28 : 20, wide: v === 1 }, movieDuration);
+    }
+    return copy;
+  };
+
+  const buildMoov = (stco) => {
+    const ctx = { stco };
+    const parts = [];
+    for (const c of moovChildren) {
+      if (c.type === 'mvex') continue; // no more fragments
+      if (c.type === 'trak') parts.push(mapBox(c, ctx));
+      else {
+        const copy = bytes.slice(c.start, c.end);
+        if (c.type === 'mvhd') {
+          patchDuration(copy, c.header, timeFieldOffsets(mvhdVersion), movieDuration);
+        }
+        parts.push(copy);
+      }
+    }
+    return box('moov', ...parts);
+  };
+
+  const ftyp = box('ftyp', fourcc('M4A '), u32(0), fourcc('M4A '), fourcc('mp42'), fourcc('isom'));
+  const placeholder = buildMoov(buildStco(new Array(chunks.length).fill(0)));
+  const mdatPayloadStart = ftyp.length + placeholder.length + 8;
+
+  let cursor = mdatPayloadStart;
+  const offsets = chunks.map((c) => {
+    const o = cursor;
+    cursor += c.data.length;
+    return o;
+  });
+  if (cursor > 0xffffffff) throw new Error('File too large to flatten');
+
+  const moovFinal = buildMoov(buildStco(offsets));
+  if (moovFinal.length !== placeholder.length) throw new Error('moov size changed');
+
+  const mdat = box('mdat', ...chunks.map((c) => c.data));
+  return concat(ftyp, moovFinal, mdat);
+}
+
 // ---------- public API ----------
 
 /**

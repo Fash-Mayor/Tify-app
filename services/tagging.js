@@ -6,7 +6,13 @@
 // ============================================================
 
 import * as FileSystem from 'expo-file-system/legacy';
-import { base64ToBytes, bytesToBase64, embedM4aTags, isValidMp4 } from './m4a';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  embedM4aTags,
+  flattenFragmentedMp4,
+  isValidMp4,
+} from './m4a';
 
 async function fetchCoverBytes(coverUrl) {
   if (!coverUrl) return null;
@@ -39,13 +45,31 @@ export async function embedTrackMetadata(fileUri, track, extra = {}) {
     ]);
 
     const original = base64ToBytes(audioB64);
-    const tagged = embedM4aTags(original, {
-      title: track.title,
-      artist: track.artist,
-      album: extra.album,
-      albumArtist: extra.albumArtist,
-      coverBytes,
-    });
+
+    // YouTube serves *fragmented* MP4 (brand "dash"). Android's media scanner and many players
+    // ignore tags in those, so rebuild it as a regular M4A first (samples are copied untouched).
+    let working = original;
+    try {
+      working = flattenFragmentedMp4(original);
+    } catch (err) {
+      console.warn('[tagging] Could not convert to regular M4A, tagging as-is:', err?.message || err);
+    }
+
+    let tagged = working;
+    let tagsWritten = false;
+    try {
+      tagged = embedM4aTags(working, {
+        title: track.title,
+        artist: track.artist,
+        album: extra.album,
+        albumArtist: extra.albumArtist,
+        coverBytes,
+      });
+      tagsWritten = tagged !== working;
+    } catch (err) {
+      console.warn('[tagging] Could not write tags:', err?.message || err);
+    }
+
     if (tagged === original || !isValidMp4(tagged)) return false;
 
     // Write next to the original first so a crash can never corrupt the good file.
@@ -55,7 +79,7 @@ export async function embedTrackMetadata(fileUri, track, extra = {}) {
     });
     await FileSystem.deleteAsync(fileUri, { idempotent: true });
     await FileSystem.moveAsync({ from: tmpUri, to: fileUri });
-    return true;
+    return tagsWritten;
   } catch (err) {
     console.warn('[tagging] Skipped embedding metadata:', err?.message || err);
     return false;

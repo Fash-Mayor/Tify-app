@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
+  AppState,
   Text,
   View,
   TextInput,
@@ -9,12 +10,18 @@ import {
   Platform,
   ScrollView,
   SafeAreaView,
+  useColorScheme,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { useFonts } from 'expo-font';
+import * as Clipboard from 'expo-clipboard';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Linking from 'expo-linking';
+import TifyDownloadService from './modules/tify-download-service';
 import {
   extractSpotifyRef,
+  isBareSpotifyId,
+  probeBareSpotifyId,
   resolveSpotifyTrackOnDevice,
   resolveSpotifyCollection,
 } from './services/spotify';
@@ -24,17 +31,44 @@ import {
   downloadViaBackend,
   saveToPhoneStorage,
   shareFile,
+  getSavedFolderUri,
+  describeFolder,
+  chooseSaveFolder,
+  listCachedAudio,
+  deleteFiles,
 } from './services/downloader';
+import {
+  loadSession,
+  saveSession,
+  clearSession,
+  loadExtraStatus,
+  saveExtraStatus,
+} from './services/auth';
 import { embedTrackMetadata } from './services/tagging';
 import { loadJson, saveJson } from './services/storage';
-import { palettes } from './services/theme';
+import { palettes, LOADED_FONTS, SYSTEM_FONTS } from './services/theme';
 import { makeStyles } from './styles';
+import Icon from './components/Icon';
 import Toasts from './components/Toasts';
 import JobRow from './components/JobRow';
+import BottomNav from './components/BottomNav';
+import SettingsScreen from './components/SettingsScreen';
+import ExtraScreen from './components/ExtraScreen';
+import AuthScreen from './components/AuthScreen';
 
-// How many tracks download at the same time.
-const MAX_PARALLEL = 3;
+const LIGHT_LOGO = require('./assets/light-logo.png');
+const DARK_LOGO = require('./assets/dark-logo.png');
+
+const DEFAULT_SETTINGS = {
+  theme: 'system',
+  embedMetadata: true,
+  cloudFallback: true,
+  maxParallel: 3,
+  clipboardAutoDetect: true,
+};
 const HISTORY_LIMIT = 30;
+const SPOTIFY_URL_IN_TEXT =
+  /https?:\/\/(?:open\.spotify\.com|spotify\.link|spoti\.fi)\/\S+/i;
 
 function formatDuration(ms) {
   if (!ms || typeof ms !== 'number') return null;
@@ -54,8 +88,12 @@ function formatWhen(value) {
 }
 
 function looksLikeSpotify(text) {
+  const trimmed = text.trim();
   return (
-    text.includes('spotify.com/') || text.includes('spotify.link/') || text.startsWith('spotify:')
+    trimmed.includes('spotify.com/') ||
+    trimmed.includes('spotify.link/') ||
+    trimmed.startsWith('spotify:') ||
+    isBareSpotifyId(trimmed)
   );
 }
 
@@ -74,31 +112,74 @@ function normalizeIncomingUrl(raw) {
       text = shared[1];
     }
   }
-  const spotify = text.match(/https?:\/\/(?:open\.spotify\.com|spotify\.link|spoti\.fi)\/\S+/i);
+  const spotify = text.match(SPOTIFY_URL_IN_TEXT);
   return (spotify ? spotify[0] : text).trim();
 }
 
+function buildCanonicalUrl(ref) {
+  return `https://open.spotify.com/${ref.type}/${ref.id}`;
+}
+
 export default function App() {
+  const [fontsLoaded] = useFonts({
+    SpaceGrotesk_700Bold: require('@expo-google-fonts/space-grotesk/700Bold/SpaceGrotesk_700Bold.ttf'),
+    SpaceGrotesk_600SemiBold: require('@expo-google-fonts/space-grotesk/600SemiBold/SpaceGrotesk_600SemiBold.ttf'),
+    DMSans_400Regular: require('@expo-google-fonts/dm-sans/400Regular/DMSans_400Regular.ttf'),
+    DMSans_600SemiBold: require('@expo-google-fonts/dm-sans/600SemiBold/DMSans_600SemiBold.ttf'),
+    IBMPlexMono_500Medium: require('@expo-google-fonts/ibm-plex-mono/500Medium/IBMPlexMono_500Medium.ttf'),
+  });
+
+  const systemScheme = useColorScheme();
+  const [screen, setScreen] = useState('downloader'); // 'downloader' | 'extra' | 'settings' | 'auth'
+  const [authReturnScreen, setAuthReturnScreen] = useState('extra');
   const [url, setUrl] = useState('');
+  const [inputFocused, setInputFocused] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [preview, setPreview] = useState(null); // { kind: 'track', track } | { kind: 'collection', collection }
   const [jobs, setJobs] = useState([]);
+  const [queueLoaded, setQueueLoaded] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [history, setHistory] = useState([]);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const [toasts, setToasts] = useState([]);
-  const [themeMode, setThemeMode] = useState('dark');
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [savedFolder, setSavedFolder] = useState(null);
+  const [cacheStats, setCacheStats] = useState({ count: 0, bytes: 0 });
+  const [clearingCache, setClearingCache] = useState(false);
+  const [notifPermission, setNotifPermission] = useState(
+    Platform.OS === 'android' ? 'denied' : 'unavailable'
+  );
+  const [session, setSession] = useState(null);
+  const [extraUnlocked, setExtraUnlocked] = useState(false);
 
   const lastPreviewKeyRef = useRef(null);
   const startedRef = useRef(new Set());
   const jobsRef = useRef([]);
+  const settingsRef = useRef(DEFAULT_SETTINGS);
+  const urlRef = useRef('');
+  const lastClipboardRef = useRef('');
+  const notifPromptedRef = useRef(false);
+  const lastFgUpdateRef = useRef(0);
+  const fgTimerRef = useRef(null);
   const counterRef = useRef(0);
 
-  const theme = palettes[themeMode] || palettes.dark;
-  const styles = useMemo(() => makeStyles(theme), [theme]);
-  const engineUsed = Platform.OS === 'web' ? 'Cloud API' : 'On-Device (Residential IP)';
+  const resolvedMode =
+    settings.theme === 'system'
+      ? systemScheme === 'light'
+        ? 'light'
+        : 'dark'
+      : settings.theme;
+  const theme = palettes[resolvedMode] || palettes.dark;
+  const styles = useMemo(
+    () => makeStyles(theme, fontsLoaded ? LOADED_FONTS : SYSTEM_FONTS),
+    [theme, fontsLoaded]
+  );
+  const engineUsed = Platform.OS === 'web' ? 'Cloud API' : 'On-device';
 
   jobsRef.current = jobs;
+  settingsRef.current = settings;
+  urlRef.current = url;
 
   // ------------------------------------------------------------
   // Toasts
@@ -113,12 +194,37 @@ export default function App() {
   );
 
   // ------------------------------------------------------------
-  // Settings (theme) & persisted "Recent downloads"
+  // Initial load: settings, history, queued jobs, session, Extra, notifications
   // ------------------------------------------------------------
   useEffect(() => {
     (async () => {
-      const settings = await loadJson('settings', {});
-      if (settings?.theme && palettes[settings.theme]) setThemeMode(settings.theme);
+      const savedSettings = await loadJson('settings', {});
+      const merged = {
+        ...DEFAULT_SETTINGS,
+        ...(savedSettings && typeof savedSettings === 'object' ? savedSettings : {}),
+      };
+      if (merged.theme !== 'system' && !palettes[merged.theme]) {
+        merged.theme = DEFAULT_SETTINGS.theme;
+      }
+      const slots = Number(merged.maxParallel);
+      merged.maxParallel =
+        Number.isInteger(slots) && slots >= 1 && slots <= 4
+          ? slots
+          : DEFAULT_SETTINGS.maxParallel;
+      merged.embedMetadata = Boolean(merged.embedMetadata);
+      merged.cloudFallback = Boolean(merged.cloudFallback);
+      merged.clipboardAutoDetect = Boolean(merged.clipboardAutoDetect);
+      settingsRef.current = merged;
+      setSettings(merged);
+
+      const [savedSession, savedExtra, permStatus] = await Promise.all([
+        loadSession(),
+        loadExtraStatus(),
+        TifyDownloadService.checkNotificationPermission(),
+      ]);
+      setSession(savedSession);
+      setExtraUnlocked(savedExtra);
+      setNotifPermission(permStatus);
 
       const saved = await loadJson('history', []);
       let items = Array.isArray(saved) ? saved : [];
@@ -138,6 +244,22 @@ export default function App() {
       }
       setHistory(items);
       setHistoryLoaded(true);
+
+      const savedQueue = await loadJson('queue', []);
+      if (Array.isArray(savedQueue) && savedQueue.length) {
+        const restored = savedQueue
+          .filter((item) => item && item.url && item.trackId)
+          .map((item) => ({
+            ...item,
+            id: `job-${++counterRef.current}`,
+            status: 'queued',
+            progress: 0,
+          }));
+        if (restored.length) {
+          setJobs(restored);
+        }
+      }
+      setQueueLoaded(true);
     })();
   }, []);
 
@@ -145,14 +267,114 @@ export default function App() {
     if (historyLoaded) saveJson('history', history);
   }, [history, historyLoaded]);
 
+  useEffect(() => {
+    if (!queueLoaded) return;
+    const pending = jobs
+      .filter((j) => j.status === 'queued')
+      .map(({ trackId, url: jobUrl, knownTrack, collection, album }) => ({
+        trackId,
+        url: jobUrl,
+        knownTrack,
+        collection,
+        album,
+      }));
+    saveJson('queue', pending);
+  }, [jobs, queueLoaded]);
+
+  const updateSettings = useCallback((patch) => {
+    const next = { ...settingsRef.current, ...patch };
+    settingsRef.current = next;
+    setSettings(next);
+    saveJson('settings', next);
+  }, []);
+
   const toggleTheme = () => {
-    const next = themeMode === 'dark' ? 'light' : 'dark';
-    setThemeMode(next);
-    saveJson('settings', { theme: next });
+    updateSettings({ theme: resolvedMode === 'dark' ? 'light' : 'dark' });
   };
 
   const addToHistory = (item) => {
     setHistory((prev) => [item, ...prev.filter((x) => x.id !== item.id)].slice(0, HISTORY_LIMIT));
+  };
+
+  // ------------------------------------------------------------
+  // Local mock Auth & Tify Extra actions (non-blocking)
+  // ------------------------------------------------------------
+  const handleOpenAuth = (fromScreen) => {
+    setAuthReturnScreen(fromScreen);
+    setScreen('auth');
+  };
+
+  const handleSignIn = async ({ email, provider }) => {
+    const nextSession = { email, provider, signedInAt: Date.now() };
+    setSession(nextSession);
+    await saveSession(nextSession);
+    showToast('success', `Signed in locally as ${email}`);
+  };
+
+  const handleSignOut = async () => {
+    setSession(null);
+    await clearSession();
+    showToast('info', 'Signed out.');
+  };
+
+  const handleToggleExtra = async () => {
+    const next = !extraUnlocked;
+    setExtraUnlocked(next);
+    await saveExtraStatus(next);
+    showToast(
+      next ? 'success' : 'info',
+      next ? 'Lifetime Extra enabled (local preview).' : 'Switched back to Free preview.'
+    );
+  };
+
+  // ------------------------------------------------------------
+  // Notification permission helper (Android 13+)
+  // ------------------------------------------------------------
+  const handleRequestNotifPermission = useCallback(async () => {
+    const status = await TifyDownloadService.requestNotificationPermission();
+    setNotifPermission(status);
+    if (status === 'granted') {
+      showToast('success', 'Background download notifications enabled.');
+    } else if (status === 'denied') {
+      showToast('info', 'Notifications denied — downloads still run while Tify is open.');
+    }
+    return status;
+  }, [showToast]);
+
+  // ------------------------------------------------------------
+  // Storage stats & folder selection (Settings + Clear)
+  // ------------------------------------------------------------
+  const refreshStorageInfo = useCallback(async () => {
+    if (Platform.OS === 'android') {
+      const uri = await getSavedFolderUri();
+      setSavedFolder(describeFolder(uri));
+      const perm = await TifyDownloadService.checkNotificationPermission();
+      setNotifPermission(perm);
+    }
+    if (Platform.OS !== 'web') {
+      const files = await listCachedAudio();
+      const bytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
+      setCacheStats({ count: files.length, bytes });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (screen === 'settings') {
+      refreshStorageInfo();
+    }
+  }, [screen, refreshStorageInfo]);
+
+  const handleChangeFolder = async () => {
+    try {
+      const uri = await chooseSaveFolder();
+      if (uri) {
+        const desc = describeFolder(uri);
+        setSavedFolder(desc);
+        showToast('success', `Save folder set to ${desc}`);
+      }
+    } catch (err) {
+      showToast('error', err?.message || 'Could not change save folder.');
+    }
   };
 
   // ------------------------------------------------------------
@@ -162,7 +384,10 @@ export default function App() {
     if (Platform.OS === 'web') return;
     const accept = (raw) => {
       const incoming = normalizeIncomingUrl(raw);
-      if (incoming && looksLikeSpotify(incoming)) setUrl(incoming);
+      if (incoming && looksLikeSpotify(incoming)) {
+        setUrl(incoming);
+        setScreen('downloader');
+      }
     };
     // Cold start: the app was launched by sharing a link to it.
     Linking.getInitialURL().then(accept).catch(() => {});
@@ -171,8 +396,79 @@ export default function App() {
   }, []);
 
   // ------------------------------------------------------------
-  // Instant on-device preview as soon as a valid link is pasted
-  // (single track or whole album / playlist)
+  // Clipboard auto-detect (native only: URLs + bare 22-char Spotify IDs)
+  // ------------------------------------------------------------
+  const checkClipboard = useCallback(async () => {
+    if (Platform.OS === 'web') return;
+    if (!settingsRef.current.clipboardAutoDetect) return;
+    if (urlRef.current.trim().length > 0) return;
+
+    try {
+      const hasString = await Clipboard.hasStringAsync();
+      if (!hasString) return;
+      const raw = (await Clipboard.getStringAsync())?.trim();
+      if (!raw) return;
+
+      const urlMatch = raw.match(SPOTIFY_URL_IN_TEXT);
+      const uriMatch = raw.match(/spotify:(?:track|album|playlist):[A-Za-z0-9]{22}/i);
+      const candidate = urlMatch ? urlMatch[0] : uriMatch ? uriMatch[0] : isBareSpotifyId(raw) ? raw : null;
+      if (!candidate || candidate === lastClipboardRef.current) return;
+
+      lastClipboardRef.current = candidate;
+
+      if (isBareSpotifyId(candidate)) {
+        const ref = await probeBareSpotifyId(candidate);
+        if (!ref) return;
+        if (urlRef.current.trim().length > 0) return;
+        setUrl(candidate); // Keep bare 22-char ID as-is in the input box
+        showToast('info', 'Spotify ID detected from clipboard');
+      } else {
+        if (urlRef.current.trim().length > 0) return;
+        setUrl(candidate);
+        showToast('info', 'Spotify link detected from clipboard');
+      }
+    } catch {
+      // Clipboard read errors are non-fatal
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    checkClipboard();
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') checkClipboard();
+    });
+    return () => sub.remove();
+  }, [checkClipboard]);
+
+  const handlePasteClipboard = async () => {
+    if (Platform.OS === 'web') {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text) setUrl(text.trim());
+        } catch {
+          showToast('info', 'Press Ctrl+V / Cmd+V in the box to paste your link.');
+        }
+      }
+      return;
+    }
+
+    try {
+      const text = (await Clipboard.getStringAsync())?.trim();
+      if (text) {
+        lastClipboardRef.current = text;
+        setUrl(text);
+      } else {
+        showToast('info', 'Clipboard is empty.');
+      }
+    } catch {
+      showToast('error', 'Could not read clipboard.');
+    }
+  };
+
+  // ------------------------------------------------------------
+  // Instant on-device preview as soon as a valid link or 22-char ID is pasted
   // ------------------------------------------------------------
   useEffect(() => {
     let cancelled = false;
@@ -193,8 +489,9 @@ export default function App() {
       setPreview(null);
       setPreviewLoading(true);
       try {
+        const canonical = buildCanonicalUrl(ref);
         if (ref.type === 'track') {
-          const track = await resolveSpotifyTrackOnDevice(trimmed);
+          const track = await resolveSpotifyTrackOnDevice(canonical);
           if (!cancelled) setPreview({ kind: 'track', track });
         } else {
           const collection = await resolveSpotifyCollection(ref.type, ref.id);
@@ -212,24 +509,12 @@ export default function App() {
     return () => {
       cancelled = true;
       clearTimeout(timer);
-      // Interrupted before finishing: allow the next run to retry this link.
       if (key && !finished && lastPreviewKeyRef.current === key) lastPreviewKeyRef.current = null;
     };
   }, [url, showToast]);
 
-  const handlePasteClipboard = async () => {
-    if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard) {
-      try {
-        const text = await navigator.clipboard.readText();
-        if (text) setUrl(text.trim());
-      } catch {
-        showToast('info', 'Press Ctrl+V / Cmd+V in the box to paste your link.');
-      }
-    }
-  };
-
   // ------------------------------------------------------------
-  // Download queue: up to MAX_PARALLEL tracks at once
+  // Download queue: up to settings.maxParallel tracks at once
   // ------------------------------------------------------------
   const updateJob = useCallback((id, patch) => {
     setJobs((prev) => prev.map((j) => (j.id === id ? { ...j, ...patch } : j)));
@@ -251,8 +536,14 @@ export default function App() {
         try {
           result = await downloadOnDevice(job.url, hooks);
         } catch (onDeviceErr) {
-          console.warn('[!] On-device extraction failed, falling back to tify-api:', onDeviceErr.message);
-          updateJob(job.id, { message: 'Switching to Cloud API fallback...' });
+          if (!settingsRef.current.cloudFallback) {
+            throw onDeviceErr;
+          }
+          console.warn(
+            '[!] On-device extraction failed, falling back to tify-api:',
+            onDeviceErr.message
+          );
+          updateJob(job.id, { message: 'Switching to Cloud API fallback…' });
           result = await downloadViaBackend(job.url, hooks);
         }
       } else {
@@ -263,7 +554,7 @@ export default function App() {
       const track = result.track || job.knownTrack || null;
 
       let tagged = false;
-      if (Platform.OS !== 'web' && result.localUri && track) {
+      if (Platform.OS !== 'web' && result.localUri && track && settingsRef.current.embedMetadata) {
         updateJob(job.id, { stage: 'tagging', message: 'Embedding cover art & tags…', progress: 96 });
         tagged = await embedTrackMetadata(result.localUri, track, { album: job.album });
       }
@@ -290,7 +581,12 @@ export default function App() {
       });
 
       if (Platform.OS === 'web') {
-        showToast('success', `Downloaded "${result.fileName}" to your browser downloads!`);
+        showToast('success', `Downloaded "${result.fileName}" to your browser downloads`);
+      } else if (AppState.currentState !== 'active') {
+        TifyDownloadService.showCompleted({
+          title: track?.title || result.fileName,
+          body: tagged ? 'Tagged .m4a ready to save' : 'Audio ready to save',
+        });
       }
     } catch (err) {
       console.error(err);
@@ -302,9 +598,10 @@ export default function App() {
     }
   };
 
-  // Scheduler: whenever the job list changes, fill free slots with queued jobs.
+  // Scheduler: whenever the job list, slot count, or pause state changes, fill free slots.
   useEffect(() => {
-    let slots = MAX_PARALLEL - jobs.filter((j) => j.status === 'running').length;
+    if (paused) return;
+    let slots = settings.maxParallel - jobs.filter((j) => j.status === 'running').length;
     for (const job of jobs) {
       if (slots <= 0) break;
       if (job.status === 'queued' && !startedRef.current.has(job.id)) {
@@ -314,7 +611,88 @@ export default function App() {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobs]);
+  }, [jobs, settings.maxParallel, paused]);
+
+  // ------------------------------------------------------------
+  // Android foreground service notification sync & actions
+  // ------------------------------------------------------------
+  useEffect(() => {
+    if (!TifyDownloadService.isAvailable) return undefined;
+    const sub = TifyDownloadService.addActionListener((event) => {
+      const action = event?.action;
+      if (action === 'pause') {
+        setPaused(true);
+      } else if (action === 'resume') {
+        setPaused(false);
+      } else if (action === 'cancel') {
+        setPaused(false);
+        setJobs((prev) => prev.filter((j) => j.status !== 'queued'));
+        if (!jobsRef.current.some((j) => j.status === 'running')) {
+          TifyDownloadService.stop();
+        }
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!TifyDownloadService.isAvailable) return undefined;
+
+    const runningJobs = jobs.filter((j) => j.status === 'running');
+    const queuedCount = jobs.filter((j) => j.status === 'queued').length;
+    const activeCount = runningJobs.length;
+    const shouldRun = activeCount > 0 || (queuedCount > 0 && !paused);
+
+    if (fgTimerRef.current) {
+      clearTimeout(fgTimerRef.current);
+      fgTimerRef.current = null;
+    }
+
+    if (!shouldRun) {
+      TifyDownloadService.stop();
+      return undefined;
+    }
+
+    const pushUpdate = async () => {
+      if (!notifPromptedRef.current) {
+        notifPromptedRef.current = true;
+        const status = await TifyDownloadService.requestNotificationPermission();
+        setNotifPermission(status);
+      }
+      const primary = runningJobs[0];
+      const avgProgress = activeCount
+        ? Math.round(runningJobs.reduce((sum, j) => sum + (j.progress || 0), 0) / activeCount)
+        : 0;
+      const title = primary?.track?.title
+        ? `Tify • ${primary.track.title}`
+        : `Tify • Downloading ${activeCount || queuedCount}`;
+      const bodyParts = [`${activeCount} active`];
+      if (queuedCount > 0) bodyParts.push(`${queuedCount} queued`);
+      if (paused) bodyParts.push('Paused');
+      const body = `${bodyParts.join(' • ')}${activeCount ? ` • ${avgProgress}%` : ''}`;
+      lastFgUpdateRef.current = Date.now();
+      await TifyDownloadService.startOrUpdate({
+        title,
+        body,
+        progress: avgProgress,
+        paused,
+      });
+    };
+
+    const elapsed = Date.now() - lastFgUpdateRef.current;
+    if (elapsed >= 500) {
+      pushUpdate();
+    } else {
+      fgTimerRef.current = setTimeout(pushUpdate, 500 - elapsed);
+    }
+
+    return () => {
+      if (fgTimerRef.current) {
+        clearTimeout(fgTimerRef.current);
+        fgTimerRef.current = null;
+      }
+    };
+  }, [jobs, paused]);
 
   const enqueue = (items) => {
     const active = new Set(
@@ -339,17 +717,22 @@ export default function App() {
     const target = (typeof overrideUrl === 'string' ? overrideUrl : url).trim();
 
     if (!target) {
-      showToast('error', 'Please paste a Spotify link first.');
+      showToast('error', 'Please paste a Spotify link or 22-char ID first.');
       return;
     }
     if (!looksLikeSpotify(target)) {
-      showToast('error', 'That doesn’t look like a valid Spotify link.');
+      showToast('error', 'That doesn’t look like a valid Spotify link or ID.');
       return;
     }
 
     setSubmitting(true);
     try {
       const ref = await extractSpotifyRef(target);
+
+      if (isBareSpotifyId(target) && !ref) {
+        showToast('error', 'Could not find a Spotify track, album, or playlist for that ID.');
+        return;
+      }
 
       if (ref && ref.type !== 'track') {
         const collection =
@@ -377,7 +760,10 @@ export default function App() {
         );
       } else {
         const trackUrl = ref ? `https://open.spotify.com/track/${ref.id}` : target;
-        const known = preview?.kind === 'track' && ref && preview.track.id === ref.id ? preview.track : undefined;
+        const known =
+          preview?.kind === 'track' && ref && preview.track.id === ref.id
+            ? preview.track
+            : undefined;
         const { added } = enqueue([
           { trackId: ref?.id || target, url: trackUrl, knownTrack: known },
         ]);
@@ -395,7 +781,7 @@ export default function App() {
   };
 
   // ------------------------------------------------------------
-  // Job / history actions
+  // Job / history / cache actions
   // ------------------------------------------------------------
   const saveFile = async (localUri, fileName) => {
     try {
@@ -405,7 +791,7 @@ export default function App() {
         fileName.endsWith('.mp3') ? 'audio/mpeg' : 'audio/mp4'
       );
       if (res.savedDirectly) {
-        showToast('success', `Saved "${fileName}" to your phone!`);
+        showToast('success', `Saved ${fileName}${savedFolder ? ` to ${savedFolder}` : ''}`);
         return true;
       }
     } catch (err) {
@@ -450,6 +836,82 @@ export default function App() {
     setJobs((prev) => prev.filter((j) => j.status === 'queued' || j.status === 'running'));
   };
 
+  const collectCachedTargets = async () => {
+    const targets = new Set();
+    history.forEach((h) => h.localUri && targets.add(h.localUri));
+    jobsRef.current
+      .filter((j) => j.status === 'done' && j.result?.localUri)
+      .forEach((j) => targets.add(j.result.localUri));
+
+    const busy = jobsRef.current.some((j) => j.status === 'running' || j.status === 'queued');
+    if (Platform.OS !== 'web' && !busy) {
+      const files = await listCachedAudio();
+      files.forEach((f) => targets.add(f.uri));
+    }
+    return targets;
+  };
+
+  // Settings -> Working copies -> Clear: delete cached files but keep history rows ("File moved" / Again).
+  const handleClearWorkingCopies = async () => {
+    if (Platform.OS === 'web') return;
+    setClearingCache(true);
+    try {
+      const targets = await collectCachedTargets();
+      const { deleted, freedBytes } = await deleteFiles(targets);
+
+      setHistory((prev) =>
+        prev.map((item) =>
+          item.localUri && targets.has(item.localUri) ? { ...item, localUri: null } : item
+        )
+      );
+      setJobs((prev) =>
+        prev.filter(
+          (j) => !(j.status === 'done' && j.result?.localUri && targets.has(j.result.localUri))
+        )
+      );
+      await refreshStorageInfo();
+
+      if (deleted > 0) {
+        showToast('success', `Freed ${(freedBytes / 1048576).toFixed(1)} MB of cached audio.`);
+      } else {
+        showToast('info', 'No cached files to clear.');
+      }
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  // Downloader -> Recent downloads -> Clear: forget entries AND delete cached files.
+  const clearHistory = async () => {
+    let deleted = 0;
+    let freedBytes = 0;
+    let targets = new Set();
+
+    if (Platform.OS !== 'web') {
+      targets = await collectCachedTargets();
+      const res = await deleteFiles(targets);
+      deleted = res.deleted;
+      freedBytes = res.freedBytes;
+    }
+
+    setHistory([]);
+    setJobs((prev) =>
+      prev.filter(
+        (j) => !(j.status === 'done' && j.result?.localUri && targets.has(j.result.localUri))
+      )
+    );
+    await refreshStorageInfo();
+
+    if (deleted > 0) {
+      showToast(
+        'success',
+        `Cleared history and freed ${(freedBytes / 1048576).toFixed(1)} MB of cached audio.`
+      );
+    } else {
+      showToast('info', 'History cleared.');
+    }
+  };
+
   const handleHistoryAction = async (item) => {
     if (Platform.OS !== 'web' && item.localUri) {
       await saveFile(item.localUri, item.fileName);
@@ -469,241 +931,369 @@ export default function App() {
   const unsavedCount = doneJobs.filter((j) => !j.saved).length;
   const finishedCount = jobs.filter((j) => j.status === 'done' || j.status === 'error').length;
 
+  const todayUtcKey = new Date().toISOString().slice(0, 10);
+  const todayCount = history.filter((item) => {
+    if (typeof item.downloadedAt !== 'number') return false;
+    return new Date(item.downloadedAt).toISOString().slice(0, 10) === todayUtcKey;
+  }).length;
+
   const collection = preview?.kind === 'collection' ? preview.collection : null;
   const previewTrack = preview?.kind === 'track' ? preview.track : null;
+  const collectionTotalMs = collection
+    ? collection.tracks.reduce((sum, t) => sum + (t.durationMs || 0), 0)
+    : 0;
+  const collectionMeta = collection
+    ? `${collection.tracks.length} track${collection.tracks.length === 1 ? '' : 's'}${
+        collectionTotalMs > 0 ? ` • ${formatDuration(collectionTotalMs)}` : ''
+      }`
+    : null;
   const buttonLabel = collection
     ? `Download ${collection.type} (${collection.tracks.length} tracks)`
-    : 'Download Audio (.m4a)';
+    : 'Download audio (.m4a)';
+
+  const previewEntity = previewTrack || collection;
+  const activeNavTab = screen === 'auth' ? null : screen;
 
   return (
     <SafeAreaView style={styles.safeArea}>
       <StatusBar style={theme.mode === 'dark' ? 'light' : 'dark'} />
-      <Toasts toasts={toasts} onDismiss={dismissToast} styles={styles} />
+      <Toasts toasts={toasts} onDismiss={dismissToast} styles={styles} theme={theme} />
 
-      <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-        <View style={styles.ambientGlow} pointerEvents="none" />
-
-        <View style={styles.mainWrapper}>
-          {/* Header / Branding */}
-          <View style={styles.header}>
-            <View style={styles.titleRow}>
-              <View style={styles.logoCircle}>
-                <Text style={styles.logoIcon}>♫</Text>
-              </View>
-              <View>
-                <Text style={styles.title}>Tify</Text>
-                <Text style={styles.subtitle}>Tify • Spotify Downloader</Text>
-              </View>
-            </View>
-            <TouchableOpacity
-              style={styles.themeToggle}
-              onPress={toggleTheme}
-              accessibilityLabel="Toggle dark and light mode"
-            >
-              <Text style={styles.themeToggleText}>{theme.mode === 'dark' ? '☀️' : '🌙'}</Text>
-            </TouchableOpacity>
-          </View>
-
-          {/* Main Input Card */}
-          <View style={styles.card}>
-            <Text style={styles.inputLabel}>SPOTIFY TRACK, ALBUM OR PLAYLIST LINK</Text>
-
-            <View style={styles.inputRow}>
-              <TextInput
-                style={styles.input}
-                placeholder="https://open.spotify.com/track/..."
-                placeholderTextColor={theme.textFaint}
-                keyboardAppearance={theme.mode}
-                value={url}
-                onChangeText={setUrl}
-                editable={!submitting}
-                autoCapitalize="none"
-                autoCorrect={false}
-                onSubmitEditing={() => !submitting && triggerDownload()}
-              />
-
-              {url.length > 0 && !submitting ? (
-                <TouchableOpacity
-                  style={styles.inlineActionBtn}
-                  onPress={() => {
-                    setUrl('');
-                    setPreview(null);
-                    lastPreviewKeyRef.current = null;
-                  }}
-                >
-                  <Text style={styles.inlineActionText}>Clear</Text>
-                </TouchableOpacity>
-              ) : Platform.OS === 'web' && !submitting ? (
-                <TouchableOpacity style={styles.inlineActionBtn} onPress={handlePasteClipboard}>
-                  <Text style={styles.inlineActionText}>Paste</Text>
-                </TouchableOpacity>
-              ) : null}
-            </View>
-
-            <TouchableOpacity
-              style={[styles.primaryButton, submitting && styles.primaryButtonDisabled]}
-              onPress={() => triggerDownload()}
-              disabled={submitting}
-              activeOpacity={0.85}
-            >
-              {submitting ? (
-                <View style={styles.buttonLoadingRow}>
-                  <ActivityIndicator color={theme.onAccent} size="small" />
-                  <Text style={styles.primaryButtonText}>Checking link...</Text>
+      <ScrollView
+        style={styles.flex}
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={styles.page}>
+          {screen === 'settings' ? (
+            <SettingsScreen
+              styles={styles}
+              theme={theme}
+              settings={settings}
+              onUpdateSettings={updateSettings}
+              savedFolder={savedFolder}
+              cacheStats={cacheStats}
+              clearingCache={clearingCache}
+              onChangeFolder={handleChangeFolder}
+              onClearCache={handleClearWorkingCopies}
+              extraUnlocked={extraUnlocked}
+              session={session}
+              onOpenExtra={() => setScreen('extra')}
+              notifPermission={notifPermission}
+              onRequestNotifPermission={handleRequestNotifPermission}
+              onBack={() => setScreen('downloader')}
+              showToast={showToast}
+            />
+          ) : screen === 'extra' ? (
+            <ExtraScreen
+              styles={styles}
+              theme={theme}
+              extraUnlocked={extraUnlocked}
+              session={session}
+              todayCount={todayCount}
+              onToggleExtra={handleToggleExtra}
+              onOpenAuth={() => handleOpenAuth('extra')}
+              onBack={() => setScreen('downloader')}
+              showToast={showToast}
+            />
+          ) : screen === 'auth' ? (
+            <AuthScreen
+              styles={styles}
+              theme={theme}
+              session={session}
+              onSignIn={handleSignIn}
+              onSignOut={handleSignOut}
+              onBack={() => setScreen(authReturnScreen)}
+              showToast={showToast}
+            />
+          ) : (
+            <>
+              {/* App Header */}
+              <View style={styles.header}>
+                <View style={styles.headerLeft}>
+                  <Image
+                    source={theme.mode === 'dark' ? DARK_LOGO : LIGHT_LOGO}
+                    style={styles.logoImage}
+                    accessibilityLabel="Tify logo"
+                  />
+                  <View>
+                    <Text style={styles.textHeadline}>Tify</Text>
+                    <Text style={styles.textMono}>
+                      {Platform.OS === 'web'
+                        ? 'Cloud API • Spotify → .M4A'
+                        : 'On-device Spotify → .M4A'}
+                    </Text>
+                  </View>
                 </View>
-              ) : (
-                <Text style={styles.primaryButtonText}>{buttonLabel}</Text>
-              )}
-            </TouchableOpacity>
 
-            {!submitting && !url && (
-              <TouchableOpacity
-                style={styles.samplePill}
-                onPress={() => setUrl('https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b')}
-              >
-                <Text style={styles.samplePillText}>
-                  Try sample link: The Weeknd – Blinding Lights →
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
+                <TouchableOpacity
+                  style={styles.iconButton}
+                  onPress={toggleTheme}
+                  activeOpacity={0.8}
+                  accessibilityLabel="Toggle dark or light theme"
+                >
+                  <Icon
+                    name={theme.mode === 'dark' ? 'light-mode' : 'dark-mode'}
+                    size={20}
+                    color={theme.onSurface}
+                  />
+                </TouchableOpacity>
+              </View>
 
-          {/* Live preview of the pasted link */}
-          {(previewLoading || preview) && (
-            <View style={styles.trackCard}>
-              {previewTrack || collection ? (
-                <View style={styles.trackPreviewRow}>
-                  {(previewTrack || collection).coverUrl ? (
-                    <Image
-                      source={{ uri: (previewTrack || collection).coverUrl }}
-                      style={styles.albumArt}
+              {/* Link Input Card */}
+              <View style={styles.inputCard}>
+                <View style={styles.inputGroup}>
+                  <Text style={styles.textLabelSm}>
+                    Spotify link or 22-char ID
+                  </Text>
+
+                  <View style={styles.inputRow}>
+                    <TextInput
+                      style={[styles.input, inputFocused && styles.inputFocused]}
+                      placeholder="https://open.spotify.com/... or track ID"
+                      placeholderTextColor={theme.onSurfaceVariant}
+                      keyboardAppearance={theme.mode}
+                      value={url}
+                      onChangeText={setUrl}
+                      onFocus={() => setInputFocused(true)}
+                      onBlur={() => setInputFocused(false)}
+                      editable={!submitting}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      onSubmitEditing={() => !submitting && triggerDownload()}
                     />
-                  ) : (
-                    <View style={[styles.albumArt, styles.albumArtPlaceholder]}>
-                      <Text style={styles.albumArtPlaceholderIcon}>💿</Text>
-                    </View>
-                  )}
 
-                  <View style={styles.trackMetaInfo}>
-                    <View style={styles.formatBadgeRow}>
-                      <View style={styles.formatPill}>
-                        <Text style={styles.formatPillText}>
-                          {collection ? collection.type.toUpperCase() : 'AAC / .M4A'}
+                    {url.length > 0 && !submitting ? (
+                      <TouchableOpacity
+                        style={styles.outlineButton}
+                        activeOpacity={0.8}
+                        onPress={() => {
+                          setUrl('');
+                          setPreview(null);
+                          lastPreviewKeyRef.current = null;
+                        }}
+                      >
+                        <Text style={styles.outlineButtonText}>Clear</Text>
+                      </TouchableOpacity>
+                    ) : !submitting ? (
+                      <TouchableOpacity
+                        style={styles.outlineButton}
+                        activeOpacity={0.8}
+                        onPress={handlePasteClipboard}
+                      >
+                        <Text style={styles.outlineButtonText}>Paste</Text>
+                      </TouchableOpacity>
+                    ) : null}
+                  </View>
+                </View>
+
+                <TouchableOpacity
+                  style={[styles.primaryButton, submitting && styles.primaryButtonDisabled]}
+                  onPress={() => triggerDownload()}
+                  disabled={submitting}
+                  activeOpacity={0.85}
+                >
+                  {submitting ? (
+                    <>
+                      <ActivityIndicator color={theme.onPrimary} size="small" />
+                      <Text style={styles.primaryButtonText}>Checking link…</Text>
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="download" size={20} color={theme.onPrimary} />
+                      <Text style={styles.primaryButtonText}>{buttonLabel}</Text>
+                    </>
+                  )}
+                </TouchableOpacity>
+
+                {!submitting && !url ? (
+                  <TouchableOpacity
+                    style={styles.sampleLink}
+                    onPress={() => setUrl('https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b')}
+                  >
+                    <Text style={styles.textMono}>Try sample: The Weeknd – Blinding Lights →</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+
+              {/* Instant Preview Card */}
+              {(previewLoading || preview) && (
+                <View style={styles.previewCard}>
+                  {previewEntity ? (
+                    <>
+                      {previewEntity.coverUrl ? (
+                        <Image source={{ uri: previewEntity.coverUrl }} style={styles.cover64} />
+                      ) : (
+                        <View style={styles.cover64}>
+                          <Icon name="music-note" size={26} color={theme.onSurfaceVariant} />
+                        </View>
+                      )}
+
+                      <View style={styles.previewInfo}>
+                        <View style={styles.rowBetween}>
+                          <Text style={[styles.textTitle, styles.flex]} numberOfLines={1}>
+                            {previewTrack ? previewTrack.title : collection.name}
+                          </Text>
+                          <View style={styles.codecBadge}>
+                            <Text style={styles.codecBadgeText}>AAC / .M4A</Text>
+                          </View>
+                        </View>
+
+                        <Text style={styles.textBodySm} numberOfLines={1}>
+                          {previewTrack
+                            ? previewTrack.artist || 'Spotify track'
+                            : `${collection.owner ? `${collection.owner} • ` : ''}${
+                                collection.type.charAt(0).toUpperCase() + collection.type.slice(1)
+                              }`}
                         </Text>
+
+                        {previewTrack?.durationMs ? (
+                          <Text style={styles.textMono}>
+                            {formatDuration(previewTrack.durationMs)}
+                          </Text>
+                        ) : collectionMeta ? (
+                          <Text style={styles.textMono}>{collectionMeta}</Text>
+                        ) : null}
                       </View>
-                      {previewTrack?.durationMs ? (
-                        <Text style={styles.durationText}>{formatDuration(previewTrack.durationMs)}</Text>
+                    </>
+                  ) : (
+                    <>
+                      <View style={styles.cover64} />
+                      <View style={styles.previewInfo}>
+                        <View style={[styles.skeletonLine, { width: '75%' }]} />
+                        <View style={[styles.skeletonLine, { width: '45%', height: 12 }]} />
+                      </View>
+                    </>
+                  )}
+                </View>
+              )}
+
+              {/* Active Download Queue */}
+              {jobs.length > 0 && (
+                <View style={styles.section}>
+                  <View style={styles.sectionHeader}>
+                    <Text style={styles.textLabelSm}>
+                      Downloads • {running} active
+                      {queued ? ` • ${queued} queued` : ''}
+                      {paused ? ' • paused' : ''}
+                    </Text>
+                    <View style={styles.sectionActions}>
+                      {running > 0 || queued > 0 ? (
+                        <TouchableOpacity onPress={() => setPaused((p) => !p)}>
+                          <Text style={styles.sectionActionPrimary}>
+                            {paused ? 'Resume' : 'Pause'}
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
+                      {(running > 0 || queued > 0) &&
+                      ((Platform.OS !== 'web' && unsavedCount > 1) || finishedCount > 0) ? (
+                        <Text style={styles.sectionDot}>•</Text>
+                      ) : null}
+                      {Platform.OS !== 'web' && unsavedCount > 1 ? (
+                        <TouchableOpacity onPress={handleSaveAll}>
+                          <Text style={styles.sectionActionPrimary}>
+                            Save all ({unsavedCount})
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
+                      {Platform.OS !== 'web' && unsavedCount > 1 && finishedCount > 0 ? (
+                        <Text style={styles.sectionDot}>•</Text>
+                      ) : null}
+                      {finishedCount > 0 ? (
+                        <TouchableOpacity onPress={clearFinishedJobs}>
+                          <Text style={styles.sectionActionMuted}>Clear finished</Text>
+                        </TouchableOpacity>
                       ) : null}
                     </View>
-
-                    <Text style={styles.trackTitle} numberOfLines={2}>
-                      {previewTrack ? previewTrack.title : collection.name}
-                    </Text>
-                    <Text style={styles.trackArtist} numberOfLines={1}>
-                      {previewTrack
-                        ? previewTrack.artist || 'Spotify Track'
-                        : `${collection.owner ? collection.owner + ' • ' : ''}${collection.tracks.length} tracks`}
-                    </Text>
                   </View>
-                </View>
-              ) : (
-                <View style={styles.skeletonRow}>
-                  <View style={styles.skeletonArt} />
-                  <View style={styles.skeletonTextCol}>
-                    <View style={styles.skeletonLineWide} />
-                    <View style={styles.skeletonLineShort} />
+
+                  <View style={styles.queueList}>
+                    {jobs.map((job) => (
+                      <JobRow
+                        key={job.id}
+                        job={job}
+                        styles={styles}
+                        theme={theme}
+                        onSave={handleSaveJob}
+                        onShare={handleShareJob}
+                        onRetry={handleRetry}
+                        onRemove={handleRemoveJob}
+                      />
+                    ))}
                   </View>
                 </View>
               )}
-            </View>
-          )}
 
-          {/* Download queue (parallel downloads) */}
-          {jobs.length > 0 && (
-            <View style={styles.queueSection}>
-              <View style={styles.sectionHeader}>
-                <Text style={styles.sectionTitle}>
-                  DOWNLOADS • {running} ACTIVE{queued ? ` • ${queued} QUEUED` : ''}
-                </Text>
-                <View style={styles.sectionActions}>
-                  {Platform.OS !== 'web' && unsavedCount > 1 ? (
-                    <TouchableOpacity onPress={handleSaveAll}>
-                      <Text style={styles.sectionAction}>Save all ({unsavedCount})</Text>
+              {/* Persisted Recent Downloads */}
+              {history.length > 0 && (
+                <View style={styles.section}>
+                  <View style={styles.sectionHeader}>
+                    <Text style={styles.textLabelSm}>Recent downloads</Text>
+                    <TouchableOpacity onPress={clearHistory}>
+                      <Text style={styles.sectionActionMuted}>Clear</Text>
                     </TouchableOpacity>
-                  ) : null}
-                  {finishedCount > 0 ? (
-                    <TouchableOpacity onPress={clearFinishedJobs}>
-                      <Text style={styles.sectionActionMuted}>Clear finished</Text>
-                    </TouchableOpacity>
-                  ) : null}
-                </View>
-              </View>
-
-              {jobs.map((job) => (
-                <JobRow
-                  key={job.id}
-                  job={job}
-                  styles={styles}
-                  onSave={handleSaveJob}
-                  onShare={handleShareJob}
-                  onRetry={handleRetry}
-                  onRemove={handleRemoveJob}
-                />
-              ))}
-            </View>
-          )}
-
-          {/* Recent Downloads (persisted across restarts) */}
-          {history.length > 0 && (
-            <View style={styles.historySection}>
-              <View style={styles.sectionHeader}>
-                <Text style={styles.sectionTitle}>RECENT DOWNLOADS</Text>
-                <TouchableOpacity onPress={() => setHistory([])}>
-                  <Text style={styles.sectionActionMuted}>Clear</Text>
-                </TouchableOpacity>
-              </View>
-
-              {history.map((item) => (
-                <View key={item.id} style={styles.historyItem}>
-                  {item.coverUrl ? (
-                    <Image source={{ uri: item.coverUrl }} style={styles.historyCover} />
-                  ) : (
-                    <View style={[styles.historyCover, styles.albumArtPlaceholder]}>
-                      <Text style={{ fontSize: 16 }}>🎵</Text>
-                    </View>
-                  )}
-
-                  <View style={styles.historyInfo}>
-                    <Text style={styles.historyTrackTitle} numberOfLines={1}>
-                      {item.title}
-                    </Text>
-                    <Text style={styles.historyTrackSub} numberOfLines={1}>
-                      {item.artist} • {formatWhen(item.downloadedAt)}
-                    </Text>
                   </View>
 
-                  <TouchableOpacity
-                    style={styles.historyActionBtn}
-                    onPress={() => handleHistoryAction(item)}
-                  >
-                    <Text style={styles.historyActionText}>
-                      {Platform.OS !== 'web' && item.localUri ? 'Save' : 'Again'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              ))}
-            </View>
-          )}
+                  <View style={styles.historyList}>
+                    {history.map((item) => {
+                      const canSave = Platform.OS !== 'web' && Boolean(item.localUri);
+                      const isMissing = Platform.OS !== 'web' && !item.localUri;
+                      return (
+                        <View key={item.id} style={styles.historyItem}>
+                          <View style={styles.historyLeft}>
+                            {item.coverUrl ? (
+                              <Image source={{ uri: item.coverUrl }} style={styles.cover40} />
+                            ) : (
+                              <View style={styles.cover40}>
+                                <Icon name="music-note" size={18} color={theme.onSurfaceVariant} />
+                              </View>
+                            )}
 
-          {/* Footer info */}
-          <View style={styles.footer}>
-            <Text style={styles.footerText}>
-              Mode: {engineUsed} • Up to {MAX_PARALLEL} at once • Fallback:{' '}
-              {API_BASE_URL.replace(/^https?:\/\//, '')}
-            </Text>
-          </View>
+                            <View style={styles.historyText}>
+                              <Text style={styles.textTitle} numberOfLines={1}>
+                                {item.title}
+                              </Text>
+                              <Text style={styles.textBodySm} numberOfLines={1}>
+                                {item.artist} •{' '}
+                                {isMissing ? 'File moved' : formatWhen(item.downloadedAt)}
+                              </Text>
+                            </View>
+                          </View>
+
+                          <TouchableOpacity
+                            style={styles.historyButton}
+                            activeOpacity={0.8}
+                            onPress={() => handleHistoryAction(item)}
+                          >
+                            <Text
+                              style={[
+                                styles.outlineButtonText,
+                                isMissing && { color: theme.primary },
+                              ]}
+                            >
+                              {canSave ? 'Save' : 'Again'}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              )}
+
+              {/* Footer */}
+              <Text style={styles.footerText}>
+                {engineUsed} • {settings.maxParallel} slots •{' '}
+                {API_BASE_URL.replace(/^https?:\/\//, '')}
+              </Text>
+            </>
+          )}
         </View>
       </ScrollView>
+
+      {activeNavTab ? (
+        <BottomNav screen={activeNavTab} onChange={setScreen} styles={styles} theme={theme} />
+      ) : null}
     </SafeAreaView>
   );
 }

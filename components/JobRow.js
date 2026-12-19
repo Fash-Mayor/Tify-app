@@ -1,78 +1,117 @@
 import React from 'react';
 import { Image, Platform, Text, TouchableOpacity, View } from 'react-native';
+import Icon from './Icon';
+
+function Cover({ uri, styles, theme, dim }) {
+  if (uri) {
+    return <Image source={{ uri }} style={[styles.cover48, dim && { opacity: 0.8 }]} />;
+  }
+  return (
+    <View style={styles.cover48}>
+      <Icon name="music-note" size={22} color={theme.onSurfaceVariant} />
+    </View>
+  );
+}
 
 /**
- * One row of the download queue: cover, title, progress bar, and Save / Share / Retry actions.
- * Progress is shown as a plain width % (cheap enough for several parallel downloads).
+ * One queue row, following the design system's card variants:
+ * done (Save / Share), running (progress bar), queued (muted), error (Retry).
  */
-export default function JobRow({ job, styles, onSave, onShare, onRetry, onRemove }) {
+export default function JobRow({ job, styles, theme, onSave, onShare, onRetry, onRemove }) {
   const { status, track, progress = 0 } = job;
   const title = track?.title || 'Fetching track info…';
-  const artist = track?.artist || 'Spotify Track';
+  const artist = track?.artist || 'Spotify track';
+  const pct = `${Math.round(progress)}%`;
+  const collectionPrefix = job.collection ? `${job.collection} • ` : '';
 
-  let subtitle = artist;
-  let subStyle = styles.jobSub;
-  if (status === 'queued') subtitle = `Queued • ${artist}`;
-  else if (status === 'running') subtitle = job.message || 'Working…';
-  else if (status === 'error') {
-    subtitle = job.error || 'Download failed';
-    subStyle = styles.jobSubError;
-  } else if (status === 'done') {
-    subtitle = job.saved ? 'Saved to your phone' : job.tagged ? 'Ready • tagged with cover art' : 'Ready to save';
+  if (status === 'queued') {
+    return (
+      <View style={[styles.jobCard, styles.jobCardQueued]}>
+        <Cover uri={track?.coverUrl} styles={styles} theme={theme} dim />
+        <View style={styles.jobInfo}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.textTitle, styles.flex]} numberOfLines={1}>
+              {title}
+            </Text>
+            <Text style={styles.textMono}>Queued</Text>
+          </View>
+          <Text style={styles.textBodySm} numberOfLines={1}>
+            {collectionPrefix}
+            {artist} • Waiting for slot
+          </Text>
+        </View>
+        <TouchableOpacity onPress={() => onRemove(job.id)} hitSlop={10} accessibilityLabel="Remove from queue">
+          <Icon name="close" size={18} color={theme.onSurfaceVariant} />
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  const isError = status === 'error';
+  const isDone = status === 'done';
+
+  let subtitle = job.message || 'Working…';
+  if (isError) subtitle = job.error || 'Download failed';
+  else if (isDone) {
+    subtitle = job.saved
+      ? 'Saved to your phone'
+      : job.tagged
+        ? 'Ready • tagged with cover art'
+        : 'Ready to save';
   }
 
   return (
-    <View style={styles.jobRow}>
+    <View style={[styles.jobCard, isError && styles.jobCardError]}>
       <View style={styles.jobTop}>
-        {track?.coverUrl ? (
-          <Image source={{ uri: track.coverUrl }} style={styles.jobCover} />
-        ) : (
-          <View style={[styles.jobCover, styles.albumArtPlaceholder]}>
-            <Text style={{ fontSize: 18 }}>🎵</Text>
-          </View>
-        )}
-
+        <Cover uri={track?.coverUrl} styles={styles} theme={theme} />
         <View style={styles.jobInfo}>
-          <Text style={styles.jobTitle} numberOfLines={1}>
-            {title}
-          </Text>
-          <Text style={subStyle} numberOfLines={status === 'error' ? 2 : 1}>
-            {job.collection && status !== 'error' ? `${job.collection} • ` : ''}
+          <View style={styles.rowBetween}>
+            <Text style={[styles.textTitle, styles.flex]} numberOfLines={1}>
+              {title}
+            </Text>
+            {status === 'running' ? <Text style={styles.textMonoPrimary}>{pct}</Text> : null}
+            {isDone ? <Text style={styles.textMonoSecondary}>100%</Text> : null}
+            {status !== 'running' ? (
+              <TouchableOpacity onPress={() => onRemove(job.id)} hitSlop={10} accessibilityLabel="Remove">
+                <Icon name="close" size={18} color={theme.onSurfaceVariant} />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          <Text style={isError ? styles.textError : styles.textBodySm} numberOfLines={isError ? 2 : 1}>
+            {isError ? '' : collectionPrefix}
             {subtitle}
           </Text>
         </View>
-
-        {status === 'running' ? <Text style={styles.jobPercent}>{Math.round(progress)}%</Text> : null}
-        {status !== 'running' ? (
-          <TouchableOpacity onPress={() => onRemove(job.id)} hitSlop={10}>
-            <Text style={styles.jobClose}>✕</Text>
-          </TouchableOpacity>
-        ) : null}
       </View>
 
       {status === 'running' ? (
-        <View style={styles.progressBarTrack}>
-          <View style={[styles.progressBarFill, { width: `${Math.max(2, Math.min(100, progress))}%` }]} />
+        <View
+          style={styles.progressTrack}
+          accessibilityRole="progressbar"
+          accessibilityValue={{ min: 0, max: 100, now: Math.round(progress) }}
+        >
+          <View style={[styles.progressFill, { width: `${Math.max(2, Math.min(100, progress))}%` }]} />
         </View>
       ) : null}
 
-      {status === 'done' && Platform.OS !== 'web' && job.result?.localUri ? (
-        <View style={styles.jobActions}>
-          <TouchableOpacity style={styles.savePrimaryBtn} onPress={() => onSave(job)} activeOpacity={0.85}>
-            <Text style={styles.savePrimaryBtnText}>
-              {job.saved ? '✓ Saved (Tap to Save Copy)' : '⬇ Save to Phone'}
-            </Text>
+      {isDone && Platform.OS !== 'web' && job.result?.localUri ? (
+        <View style={styles.actionsRow}>
+          <TouchableOpacity style={styles.secondaryButton} onPress={() => onSave(job)} activeOpacity={0.85}>
+            <Icon name="download-done" size={16} color={theme.onSecondary} />
+            <Text style={styles.secondaryButtonText}>{job.saved ? 'Saved • save copy' : 'Save'}</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.shareSecondaryBtn} onPress={() => onShare(job)}>
-            <Text style={styles.shareSecondaryBtnText}>Share</Text>
+          <TouchableOpacity style={styles.smallOutlineButton} onPress={() => onShare(job)} activeOpacity={0.85}>
+            <Icon name="ios-share" size={16} color={theme.onSurface} />
+            <Text style={styles.outlineButtonText}>Share</Text>
           </TouchableOpacity>
         </View>
       ) : null}
 
-      {status === 'error' ? (
-        <View style={styles.jobActions}>
-          <TouchableOpacity style={styles.shareSecondaryBtn} onPress={() => onRetry(job)}>
-            <Text style={styles.shareSecondaryBtnText}>↻ Retry</Text>
+      {isError ? (
+        <View style={styles.actionsRow}>
+          <TouchableOpacity style={styles.smallOutlineButton} onPress={() => onRetry(job)} activeOpacity={0.85}>
+            <Icon name="refresh" size={16} color={theme.onSurface} />
+            <Text style={styles.outlineButtonText}>Retry</Text>
           </TouchableOpacity>
         </View>
       ) : null}

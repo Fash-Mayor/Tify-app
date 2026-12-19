@@ -115,6 +115,88 @@ export async function shareFile(localUri, fileName) {
 }
 
 // ------------------------------------------------------------
+// Save-folder helpers (Android SAF) for the Settings screen
+// ------------------------------------------------------------
+export async function getSavedFolderUri() {
+  if (!ANDROID_SAVED_DIR_FILE) return null;
+  try {
+    const info = await FileSystem.getInfoAsync(ANDROID_SAVED_DIR_FILE);
+    if (!info.exists) return null;
+    return (await FileSystem.readAsStringAsync(ANDROID_SAVED_DIR_FILE)).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** content://.../tree/primary%3AMusic%2FTify  ->  "/Music/Tify" */
+export function describeFolder(uri) {
+  if (!uri) return null;
+  const match = uri.match(/\/tree\/([^/?#]+)/);
+  if (!match) return uri;
+  let decoded = match[1];
+  try {
+    decoded = decodeURIComponent(match[1]);
+  } catch {
+    // keep raw
+  }
+  const [volume, path = ''] = decoded.split(':');
+  const prefix = volume === 'primary' ? '' : `(${volume}) `;
+  return `${prefix}/${path}`;
+}
+
+/** Ask the user to pick the folder future saves go to (Android only). */
+export async function chooseSaveFolder() {
+  if (Platform.OS !== 'android' || !FileSystem.StorageAccessFramework) return null;
+  const perm = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+  if (!perm.granted || !perm.directoryUri) return null;
+  await FileSystem.writeAsStringAsync(ANDROID_SAVED_DIR_FILE, perm.directoryUri);
+  return perm.directoryUri;
+}
+
+// ------------------------------------------------------------
+// Cached working copies inside the app's private storage
+// ------------------------------------------------------------
+const CACHED_AUDIO = /\.(m4a|mp3|tagged)$/i;
+
+export async function listCachedAudio() {
+  if (Platform.OS === 'web' || !FileSystem.documentDirectory) return [];
+  let names = [];
+  try {
+    names = await FileSystem.readDirectoryAsync(FileSystem.documentDirectory);
+  } catch {
+    return [];
+  }
+  const files = [];
+  for (const name of names.filter((n) => CACHED_AUDIO.test(n))) {
+    const uri = FileSystem.documentDirectory + name;
+    try {
+      const info = await FileSystem.getInfoAsync(uri);
+      if (info.exists) files.push({ uri, size: info.size || 0 });
+    } catch {
+      // skip unreadable entry
+    }
+  }
+  return files;
+}
+
+export async function deleteFiles(uris) {
+  let deleted = 0;
+  let freedBytes = 0;
+  for (const uri of uris) {
+    try {
+      const info = await FileSystem.getInfoAsync(uri);
+      if (!info.exists) continue;
+      await FileSystem.deleteAsync(uri, { idempotent: true });
+      deleted++;
+      freedBytes += info.size || 0;
+    } catch {
+      // keep going; a locked file shouldn't block the rest
+    }
+  }
+  return { deleted, freedBytes };
+}
+
+// ------------------------------------------------------------
 // PATH A (Primary on Mobile): on-device extraction + download
 // ------------------------------------------------------------
 export async function downloadOnDevice(targetUrl, { knownTrack, ...hooks } = {}) {
