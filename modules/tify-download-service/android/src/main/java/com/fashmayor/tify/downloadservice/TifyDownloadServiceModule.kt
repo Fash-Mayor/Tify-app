@@ -1,9 +1,11 @@
 package com.fashmayor.tify.downloadservice
 
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -93,6 +95,53 @@ class TifyDownloadServiceModule : Module() {
 
     Function("isRunning") {
       TifyDownloadForegroundService.running
+    }
+
+    Function("getAppIcon") {
+      val ctx = appContext.reactContext ?: return@Function "light"
+      val darkComp = ComponentName(ctx.packageName, "${ctx.packageName}.MainActivityDark")
+      val state = ctx.packageManager.getComponentEnabledSetting(darkComp)
+      if (state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED) "dark" else "light"
+    }
+
+    AsyncFunction("setAppIcon") { mode: String ->
+      val ctx = appContext.reactContext
+      if (ctx != null) {
+        try {
+          val pm = ctx.packageManager
+          val pkg = ctx.packageName
+          val wantDark = mode == "dark"
+          val enableComp = ComponentName(
+            pkg,
+            if (wantDark) "$pkg.MainActivityDark" else "$pkg.MainActivityLight"
+          )
+          val disableComp = ComponentName(
+            pkg,
+            if (wantDark) "$pkg.MainActivityLight" else "$pkg.MainActivityDark"
+          )
+          val enableState = pm.getComponentEnabledSetting(enableComp)
+          val disableState = pm.getComponentEnabledSetting(disableComp)
+          val alreadySet =
+            enableState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED &&
+              disableState == PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+
+          if (!alreadySet) {
+            // Enable the incoming alias FIRST so Android never sees 0 launcher activities.
+            pm.setComponentEnabledSetting(
+              enableComp,
+              PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+              PackageManager.DONT_KILL_APP
+            )
+            pm.setComponentEnabledSetting(
+              disableComp,
+              PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+              PackageManager.DONT_KILL_APP
+            )
+          }
+        } catch (_: Throwable) {
+          // ignore so JS never crashes
+        }
+      }
     }
   }
 }

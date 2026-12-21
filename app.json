@@ -5,13 +5,13 @@
     "scheme": "tify",
     "version": "1.1.0",
     "orientation": "portrait",
-    "icon": "./assets/light-logo.png",
+    "icon": "./assets/light-icon-full.png",
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "splash": {
       "image": "./assets/light-logo.png",
       "resizeMode": "contain",
-      "backgroundColor": "#f7f6fc"
+      "backgroundColor": "#FBF8FF"
     },
     "ios": {
       "supportsTablet": true,
@@ -19,8 +19,8 @@
     },
     "android": {
       "adaptiveIcon": {
-        "foregroundImage": "./assets/light-logo.png",
-        "backgroundColor": "#f7f6fc"
+        "foregroundImage": "./assets/light-adaptive-foreground.png",
+        "backgroundColor": "#8d0223"
       },
       "edgeToEdgeEnabled": true,
       "package": "com.fashmayor.tify",
@@ -74,16 +74,17 @@
     },
     "plugins": [
       "./plugins/withAndroidShareTarget",
+      "./plugins/withDynamicAppIcon",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#f7f6fc",
+          "backgroundColor": "#FBF8FF",
           "image": "./assets/light-logo.png",
           "imageWidth": 200,
           "resizeMode": "contain",
           "dark": {
             "image": "./assets/dark-logo.png",
-            "backgroundColor": "#141720"
+            "backgroundColor": "#12131A"
           }
         }
       ],

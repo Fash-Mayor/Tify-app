@@ -166,7 +166,11 @@ export default function SettingsScreen({
         <View style={styles.themeCard}>
           <View style={styles.settingsText}>
             <Text style={styles.textTitle}>Color theme</Text>
-            <Text style={styles.textBodySm}>Saved locally across app launches.</Text>
+            <Text style={styles.textBodySm}>
+              {Platform.OS === 'android'
+                ? 'Saved locally. App icon updates when you leave Tify.'
+                : 'Saved locally across app launches.'}
+            </Text>
           </View>
 
           <View style={styles.themeGrid} accessibilityRole="radiogroup">

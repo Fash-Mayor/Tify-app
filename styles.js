@@ -76,10 +76,7 @@ export function makeStyles(t, f) {
     logoImage: {
       width: 40,
       height: 40,
-      borderRadius: R.md,
-      borderWidth: 1,
-      borderColor: t.outlineVariant,
-      backgroundColor: t.surfaceLow,
+      backgroundColor: 'transparent',
     },
     logoBox: {
       width: 40,

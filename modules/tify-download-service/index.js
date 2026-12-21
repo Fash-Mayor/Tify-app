@@ -74,6 +74,24 @@ export function addActionListener(cb) {
   return nativeModule.addListener('onAction', cb);
 }
 
+export function getAppIcon() {
+  if (!isAvailable) return 'light';
+  try {
+    return nativeModule?.getAppIcon?.() || 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+export async function setAppIcon(mode) {
+  if (!isAvailable) return;
+  try {
+    await nativeModule?.setAppIcon?.(mode === 'dark' ? 'dark' : 'light');
+  } catch {
+    // ignore native errors
+  }
+}
+
 export default {
   isAvailable,
   checkNotificationPermission,
@@ -82,4 +100,6 @@ export default {
   stop,
   showCompleted,
   addActionListener,
+  getAppIcon,
+  setAppIcon,
 };

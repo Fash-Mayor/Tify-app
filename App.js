@@ -158,6 +158,8 @@ export default function App() {
   const startedRef = useRef(new Set());
   const jobsRef = useRef([]);
   const settingsRef = useRef(DEFAULT_SETTINGS);
+  const settingsLoadedRef = useRef(false);
+  const resolvedModeRef = useRef('dark');
   const urlRef = useRef('');
   const lastClipboardRef = useRef('');
   const notifPromptedRef = useRef(false);
@@ -180,6 +182,7 @@ export default function App() {
 
   jobsRef.current = jobs;
   settingsRef.current = settings;
+  resolvedModeRef.current = resolvedMode;
   urlRef.current = url;
 
   // ------------------------------------------------------------
@@ -217,6 +220,7 @@ export default function App() {
       merged.cloudFallback = Boolean(merged.cloudFallback);
       merged.clipboardAutoDetect = Boolean(merged.clipboardAutoDetect);
       settingsRef.current = merged;
+      settingsLoadedRef.current = true;
       setSettings(merged);
 
       const [savedSession, savedExtra, permStatus] = await Promise.all([
@@ -442,6 +446,21 @@ export default function App() {
     });
     return () => sub.remove();
   }, [checkClipboard]);
+
+  // Sync the Android launcher icon to the resolved app theme when leaving the app
+  // (skipped while a download is actively running so Android 14/15 never kills it).
+  useEffect(() => {
+    if (!TifyDownloadService.isAvailable) return undefined;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'background' || !settingsLoadedRef.current) return;
+      if (jobsRef.current.some((j) => j.status === 'running')) return;
+      const desired = resolvedModeRef.current === 'dark' ? 'dark' : 'light';
+      if (TifyDownloadService.getAppIcon() !== desired) {
+        TifyDownloadService.setAppIcon(desired);
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   const handlePasteClipboard = async () => {
     if (Platform.OS === 'web') {
