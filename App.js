@@ -62,6 +62,7 @@ const DARK_LOGO = require('./assets/dark-logo.png');
 const DEFAULT_SETTINGS = {
   theme: 'system',
   embedMetadata: true,
+  strictMatch: true,
   cloudFallback: true,
   maxParallel: 3,
   clipboardAutoDetect: true,
@@ -212,6 +213,7 @@ export default function App() {
           ? slots
           : DEFAULT_SETTINGS.maxParallel;
       merged.embedMetadata = Boolean(merged.embedMetadata);
+      merged.strictMatch = merged.strictMatch !== false;
       merged.cloudFallback = Boolean(merged.cloudFallback);
       merged.clipboardAutoDetect = Boolean(merged.clipboardAutoDetect);
       settingsRef.current = merged;
@@ -523,6 +525,7 @@ export default function App() {
   const runJob = async (job) => {
     const hooks = {
       knownTrack: job.knownTrack,
+      strictMatch: settingsRef.current.strictMatch,
       onStage: (stage, message) => updateJob(job.id, { stage, message }),
       onProgress: (progress) => updateJob(job.id, { progress }),
       onTrack: (track) => updateJob(job.id, { track }),
@@ -536,6 +539,9 @@ export default function App() {
         try {
           result = await downloadOnDevice(job.url, hooks);
         } catch (onDeviceErr) {
+          if (onDeviceErr?.code === 'NO_EXACT_MATCH') {
+            throw onDeviceErr;
+          }
           if (!settingsRef.current.cloudFallback) {
             throw onDeviceErr;
           }

@@ -53,11 +53,17 @@ export default function JobRow({ job, styles, theme, onSave, onShare, onRetry, o
   let subtitle = job.message || 'Working…';
   if (isError) subtitle = job.error || 'Download failed';
   else if (isDone) {
-    subtitle = job.saved
-      ? 'Saved to your phone'
-      : job.tagged
-        ? 'Ready • tagged with cover art'
-        : 'Ready to save';
+    if (job.result?.match && job.result.match.exact === false) {
+      subtitle = `Closest match: ${job.result.match.title}${
+        job.result.match.artists?.length ? ' — ' + job.result.match.artists.join(', ') : ''
+      }`;
+    } else {
+      subtitle = job.saved
+        ? 'Saved to your phone'
+        : job.tagged
+          ? 'Ready • tagged with cover art'
+          : 'Ready to save';
+    }
   }
 
   return (

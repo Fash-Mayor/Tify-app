@@ -199,7 +199,10 @@ export async function deleteFiles(uris) {
 // ------------------------------------------------------------
 // PATH A (Primary on Mobile): on-device extraction + download
 // ------------------------------------------------------------
-export async function downloadOnDevice(targetUrl, { knownTrack, ...hooks } = {}) {
+export async function downloadOnDevice(
+  targetUrl,
+  { knownTrack, strictMatch = true, ...hooks } = {}
+) {
   hooks.onStage?.('metadata', 'Resolving Spotify track metadata on device...');
   hooks.onProgress?.(5);
 
@@ -217,7 +220,7 @@ export async function downloadOnDevice(targetUrl, { knownTrack, ...hooks } = {})
   hooks.onStage?.('downloading', 'Resolving direct .m4a stream from your mobile IP...');
   hooks.onProgress?.(15);
 
-  const streamInfo = await resolveAudioStreamOnDevice(track);
+  const streamInfo = await resolveAudioStreamOnDevice(track, { strict: strictMatch });
 
   const niceName = toSafeFileName(
     `${[track.artist || streamInfo.videoAuthor, track.title].filter(Boolean).join(' - ')}.m4a`
@@ -250,7 +253,12 @@ export async function downloadOnDevice(targetUrl, { knownTrack, ...hooks } = {})
     );
   }
 
-  return { track, fileName: niceName, localUri: downloadResult.uri };
+  return {
+    track,
+    fileName: niceName,
+    localUri: downloadResult.uri,
+    match: streamInfo.match || null,
+  };
 }
 
 // ------------------------------------------------------------

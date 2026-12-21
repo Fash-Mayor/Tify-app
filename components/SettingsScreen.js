@@ -271,6 +271,15 @@ export default function SettingsScreen({
             theme={theme}
           />
           <SwitchRow
+            title="Strict song matching"
+            subtitle="Only download when title, artist & duration match"
+            value={settings.strictMatch}
+            onToggle={() => onUpdateSettings({ strictMatch: !settings.strictMatch })}
+            styles={styles}
+            theme={theme}
+            withBorder
+          />
+          <SwitchRow
             title="Cloud API fallback"
             subtitle="Retry via tify-api if on-device fails"
             value={settings.cloudFallback}
